@@ -8,8 +8,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.widget.BaseAdapter;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
+import android.widget.ListView;
 import android.widget.TextView;
 
 import java.util.ArrayList;
@@ -58,14 +59,14 @@ public final class ChannelPanel extends FrameLayout {
     private LinearLayout subTabsBox;
 
     private final List<Channel> channels;
-    private final List<Row> rows = new ArrayList<>();
     /** 当前页签下可见频道的全局下标。 */
     private final List<Integer> visible = new ArrayList<>();
     private final TextView[] tabViews = new TextView[MODE_COUNT];
     private final View scrim;
     private final LinearLayout panel;
-    private final LinearLayout rowsBox;
-    private final ScrollView scroll;
+    /** 上千个频道必须复用行视图：逐行建 View 会在主线程卡好几秒，每按一次键还要全刷一遍。 */
+    private final ListView list;
+    private final RowAdapter adapter = new RowAdapter();
     private final int panelW;
 
     private Callback callback;
@@ -81,6 +82,8 @@ public final class ChannelPanel extends FrameLayout {
     private final float k;
 
     private static final class Row {
+        int index;           // 当前绑定的全局频道下标
+        View holder;
         View root;
         TextView no;
         TextView star;
@@ -147,7 +150,7 @@ public final class ChannelPanel extends FrameLayout {
                 rebuildVisible();
                 if (!visible.isEmpty()) selected = visible.get(0);
                 applySelection();
-                scrollToSelected(false);
+                scrollToSelected();
             }
             @Override public void afterTextChanged(android.text.Editable e) {}
         });
@@ -192,18 +195,20 @@ public final class ChannelPanel extends FrameLayout {
                 LinearLayout.LayoutParams.MATCH_PARENT, Math.max(1, (int) (1 * k))));
 
         // 频道行
-        scroll = new ScrollView(ctx);
-        scroll.setVerticalScrollBarEnabled(false);
-        rowsBox = new LinearLayout(ctx);
-        rowsBox.setOrientation(LinearLayout.VERTICAL);
+        list = new ListView(ctx);
+        list.setVerticalScrollBarEnabled(false);
+        list.setDivider(null);
+        list.setSelector(android.R.color.transparent);
+        list.setCacheColorHint(Color.TRANSPARENT);
+        // 遥控器按键由 MainActivity 统一分发，列表自己不参与焦点
+        list.setFocusable(false);
         int padV = (int) (10 * k);
-        rowsBox.setPadding(0, padV, 0, padV);
-        scroll.addView(rowsBox, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        panel.addView(scroll, new LinearLayout.LayoutParams(
+        list.setPadding(0, padV, 0, padV);
+        list.setClipToPadding(false);
+        list.setAdapter(adapter);
+        panel.addView(list, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        rebuildRows(ctx);
+        rebuildVisible();
 
         // 底部：直播源设置入口（触屏点按 / 遥控器 OK）
         TextView settings = new TextView(ctx);
@@ -221,51 +226,90 @@ public final class ChannelPanel extends FrameLayout {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
     }
 
-    /** 外部直播源列表更新后重建全部行（频道清单由 MainActivity 原地更新）。 */
-    public void reloadChannels() {
-        rebuildRows(getContext());
-        rebuildSubTabs();
-        applyStars();
-        rebuildVisible();
-        applyModeTabs();
+    /** 频道清单变化后刷新（清单由 MainActivity 原地更新）；选中项按频道而不是按下标保持。 */
+    public void reloadChannels(String selectedPid) {
+        for (int i = 0; i < channels.size(); i++) {
+            if (channels.get(i).pid.equals(selectedPid)) { selected = i; break; }
+        }
         if (selected >= channels.size()) selected = Math.max(0, channels.size() - 1);
-        applySelection();
+        String sub = subMode < subLabels.size() ? subLabels.get(subMode) : null;
+        rebuildSubTabs();
+        // 分批加载时分组会陆续插入，当前分组的位置可能变了
+        int at = sub == null ? -1 : subLabels.indexOf(sub);
+        if (at >= 0 && at != subMode) {
+            subMode = at;
+            rebuildSubTabs();
+        }
+        rebuildVisible();
+        if (!visible.isEmpty() && !visible.contains(selected)) selected = nearestVisible(selected);
+        if (opened) scrollToSelected();
     }
 
-    private void rebuildRows(Context ctx) {
-        rows.clear();
-        rowsBox.removeAllViews();
-        for (int i = 0; i < channels.size(); i++) {
-            Row r = buildRow(ctx, channels.get(i), i);
-            rows.add(r);
-            rowsBox.addView(r.root);
+    /** 当前选中的频道 id，没有则为空串。 */
+    public String selectedPid() {
+        return selected >= 0 && selected < channels.size() ? channels.get(selected).pid : "";
+    }
+
+    private final class RowAdapter extends BaseAdapter {
+        @Override public int getCount() { return visible.size(); }
+        @Override public Object getItem(int pos) { return visible.get(pos); }
+        @Override public long getItemId(int pos) { return pos; }
+
+        @Override public View getView(int pos, View convert, ViewGroup parent) {
+            Row row = convert == null ? buildRow(getContext()) : (Row) convert.getTag();
+            bindRow(row, visible.get(pos));
+            return row.holder;
         }
     }
 
-    private Row buildRow(Context ctx, final Channel ch, final int index) {
-        Row r = new Row();
+    private void bindRow(Row r, int index) {
+        Channel ch = channels.get(index);
+        r.index = index;
+        boolean fav = favPids != null && favPids.contains(ch.pid);
+        String prog = provider == null ? "" : provider.programOf(index);
+        String next = provider == null ? "" : provider.nextProgramOf(index);
+        r.no.setText(String.valueOf(ch.no));
+        r.name.setText(ch.shortName());
+        r.sub.setText(ch.subName());
+        r.sub.setVisibility(ch.subName().isEmpty() ? GONE : VISIBLE);
+        r.program.setText(prog == null ? "" : prog);
+        r.next.setText(next == null || next.isEmpty() ? "" : "接下来 " + next);
+
+        boolean on = index == selected && !settingsSelected;
+        r.root.setBackground(on ? highlight() : null);
+        r.star.setText(fav ? "★" : "☆");
+        r.star.setTextColor(fav ? 0xFFFFC53D : 0xFF4A5468);
+        r.no.setTextColor(on ? 0xFFFFFFFF : 0xFFAEB8C8);
+        r.name.setTextColor(on ? 0xFFFFFFFF : 0xFFE8EDF5);
+        r.sub.setTextColor(on ? 0xFFD3DBE8 : 0xFF7E8899);
+        r.program.setTextColor(on ? 0xFFD3DBE8 : 0xFF8A94A6);
+        r.next.setTextColor(on ? 0xFF8A94A6 : 0xFF5A6476);
+    }
+
+    private Row buildRow(Context ctx) {
+        final Row r = new Row();
 
         LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.HORIZONTAL);
         root.setGravity(Gravity.CENTER_VERTICAL);
         int p = (int) (16 * k);
         root.setPadding((int) (18 * k), p, (int) (18 * k), p);
-        LinearLayout.LayoutParams rootLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rootLp.setMargins((int) (12 * k), (int) (3 * k), (int) (12 * k), (int) (3 * k));
-        root.setLayoutParams(rootLp);
+        // ListView 的行不支持 margin，外面套一层用 padding 留白
+        FrameLayout holder = new FrameLayout(ctx);
+        holder.setPadding((int) (12 * k), (int) (3 * k), (int) (12 * k), (int) (3 * k));
+        holder.addView(root, new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         // 触屏：点频道行直接换台；同时给遥控器一个可点中的视觉反馈
         root.setOnClickListener(new OnClickListener() {
             @Override public void onClick(View v) {
                 if (!opened) return;
                 close();
-                if (callback != null) callback.onConfirm(index);
+                if (callback != null) callback.onConfirm(r.index);
             }
         });
 
         // 台号
         TextView no = new TextView(ctx);
-        no.setText(String.valueOf(ch.no));
         no.setGravity(Gravity.CENTER);
         no.setTextColor(0xFFAEB8C8);
         no.setTextSize(TypedValue.COMPLEX_UNIT_PX, 34 * k);
@@ -285,18 +329,15 @@ public final class ChannelPanel extends FrameLayout {
         col.setPadding((int) (8 * k), 0, 0, 0);
 
         TextView name = new TextView(ctx);
-        name.setText(ch.shortName());
         name.setTextColor(0xFFE8EDF5);
         name.setTextSize(TypedValue.COMPLEX_UNIT_PX, 36 * k);
         name.setSingleLine(true);
         col.addView(name);
 
         TextView sub = new TextView(ctx);
-        sub.setText(ch.subName());
         sub.setTextColor(0xFF7E8899);
         sub.setTextSize(TypedValue.COMPLEX_UNIT_PX, 24 * k);
         sub.setSingleLine(true);
-        if (ch.subName().isEmpty()) sub.setVisibility(GONE);
         col.addView(sub);
 
         root.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -326,6 +367,8 @@ public final class ChannelPanel extends FrameLayout {
 
         root.addView(progCol, new LinearLayout.LayoutParams(-2, -2));
 
+        r.holder = holder;
+        holder.setTag(r);
         r.root = root;
         r.no = no;
         r.star = star;
@@ -357,35 +400,13 @@ public final class ChannelPanel extends FrameLayout {
     /** 收藏集合变化后调用，刷新星标和「收藏」页签内容。 */
     public void setFavorites(Set<String> pids) {
         favPids = pids;
-        applyStars();
-        if (opened) rebuildVisible();
+        if (mode == MODE_FAV) rebuildVisible();
+        else adapter.notifyDataSetChanged();
     }
 
-    private void applyStars() {
-        if (favPids == null) return;
-        for (int i = 0; i < channels.size(); i++) {
-            boolean fav = favPids.contains(channels.get(i).pid);
-            Row r = rows.get(i);
-            r.star.setText(fav ? "★" : "☆");
-            r.star.setTextColor(fav ? 0xFFFFC53D : 0xFF4A5468);
-        }
-    }
-
-    /** 重新拉一遍每个台的「正在播」「接下来」，需要时刷新界面文字。 */
+    /** 节目单或「正在播」有更新：只重绘屏幕上可见的行。 */
     public void refreshPrograms() {
-        if (provider == null) return;
-        for (int i = 0; i < rows.size(); i++) {
-            String t = provider.programOf(i);
-            rows.get(i).program.setText(t == null ? "" : t);
-            String n = provider.nextProgramOf(i);
-            rows.get(i).next.setText(n == null || n.isEmpty() ? "" : "接下来 " + n);
-        }
-    }
-
-    /** 只更新某一行，避免信息频繁变化时整列表重刷。 */
-    public void setProgram(int index, String text) {
-        if (index < 0 || index >= rows.size()) return;
-        rows.get(index).program.setText(text == null ? "" : text);
+        if (opened) adapter.notifyDataSetChanged();
     }
 
     public void open(int focusIndex) {
@@ -402,11 +423,11 @@ public final class ChannelPanel extends FrameLayout {
         firstOpen = false;
 
         selected = Math.max(0, Math.min(channels.size() - 1, focusIndex));
+        // 分组跟着正在看的台走：上次停在「卫视」、现在看的是央视，还停在原分组就找不到当前台
+        if (mode != MODE_FAV && query.isEmpty() && !visible.contains(selected)) showGroupOf(selected);
         if (!visible.isEmpty() && !visible.contains(selected)) {
             selected = nearestVisible(selected);
         }
-        refreshPrograms();
-        applyStars();
         applyModeTabs();
         applySelection();
 
@@ -415,7 +436,44 @@ public final class ChannelPanel extends FrameLayout {
         scrim.setAlpha(0f);
         panel.animate().translationX(0f).setDuration(200).start();
         scrim.animate().alpha(1f).setDuration(200).start();
-        scrollToSelected(false);
+        scrollToSelected();
+    }
+
+    /** 光标跳到某个频道（数字选台用），不在当前分组就切过去。 */
+    public void locate(int index) {
+        if (!opened || index < 0 || index >= channels.size()) return;
+        if (!visible.contains(index)) {
+            if (!query.isEmpty()) return;      // 正在搜索，不动筛选结果
+            showGroupOf(index);
+            applyModeTabs();
+        }
+        if (!visible.contains(index)) return;
+        settingsSelected = false;
+        selected = index;
+        applySelection();
+        scrollToSelected();
+    }
+
+    /** 切到某个频道所在的分组。 */
+    private void showGroupOf(int index) {
+        if (index < 0 || index >= channels.size()) return;
+        Channel c = channels.get(index);
+        mode = c.isExternal() ? MODE_EXT : MODE_YSP;
+        subMode = 0;
+        rebuildSubTabs();
+        subMode = c.isExternal() ? Math.max(0, subLabels.indexOf(c.group)) : (c.isCctv() ? 0 : 1);
+        showSub(subMode);
+    }
+
+    private void showSub(int sub) {
+        subMode = sub;
+        rebuildSubTabs();
+        rebuildVisible();
+    }
+
+    /** 央视、卫视的台号是连着的（17 → 18），上下键可以直接跨过去。 */
+    private boolean linkedSubs() {
+        return mode == MODE_YSP && query.isEmpty() && subLabels.size() > 1;
     }
 
     private boolean firstOpen = true;
@@ -444,7 +502,7 @@ public final class ChannelPanel extends FrameLayout {
             selected = byUser ? visible.get(0) : nearestVisible(selected);
         }
         applySelection();
-        scrollToSelected(true);
+        scrollToSelected();
     }
 
     /** 当前页签上下移动选中项（跳过不可见行）。 */
@@ -461,22 +519,33 @@ public final class ChannelPanel extends FrameLayout {
         }
         if (settingsSelected) {
             settingsSelected = false;
+            if (linkedSubs()) showSub(delta > 0 ? 0 : subLabels.size() - 1);
             selected = delta > 0 ? visible.get(0) : visible.get(visible.size() - 1);
             applySelection();
-            scrollToSelected(true);
+            scrollToSelected();
             return;
         }
         int pos = visible.indexOf(selected);
         if (pos < 0) pos = 0;
         int next = pos + delta;
         if (next < 0 || next >= visible.size()) {
+            int sub = subMode + delta;
+            if (linkedSubs() && sub >= 0 && sub < subLabels.size()) {
+                showSub(sub);
+                if (!visible.isEmpty()) {
+                    selected = delta > 0 ? visible.get(0) : visible.get(visible.size() - 1);
+                    applySelection();
+                    scrollToSelected();
+                    return;
+                }
+            }
             settingsSelected = true;
             applySelection();
             return;
         }
         selected = visible.get(next);
         applySelection();
-        scrollToSelected(true);
+        scrollToSelected();
     }
 
     /** 页签内 ◀▶ 切换。返回是否切换了。 */
@@ -488,7 +557,7 @@ public final class ChannelPanel extends FrameLayout {
             subMode = nextSub;
             rebuildSubTabs(); rebuildVisible();
             if (!visible.isEmpty()) selected = visible.get(0);
-            applySelection(); scrollToSelected(true);
+            applySelection(); scrollToSelected();
         } else {
             int nextMode = ((mode + dir) % MODE_COUNT + MODE_COUNT) % MODE_COUNT;
             setMode(nextMode, true);
@@ -497,7 +566,7 @@ public final class ChannelPanel extends FrameLayout {
                 subMode = subLabels.size() - 1;
                 rebuildSubTabs(); rebuildVisible();
                 if (!visible.isEmpty()) selected = visible.get(0);
-                applySelection(); scrollToSelected(true);
+                applySelection(); scrollToSelected();
             }
         }
         return true;
@@ -535,7 +604,7 @@ public final class ChannelPanel extends FrameLayout {
                 @Override public void onClick(View v) {
                     subMode = m; rebuildSubTabs(); rebuildVisible();
                     if (!visible.isEmpty()) selected = visible.get(0);
-                    applySelection(); scrollToSelected(true);
+                    applySelection(); scrollToSelected();
                 }
             });
             subTabsBox.addView(t, tlp);
@@ -578,12 +647,12 @@ public final class ChannelPanel extends FrameLayout {
             // 搜索过滤：台名/节目名包含关键词
             if (show && !query.isEmpty()) {
                 String prog = provider == null ? "" : provider.programOf(i);
-                show = c.name.toLowerCase().contains(query.toLowerCase())
+                show = c.name.toLowerCase(java.util.Locale.ROOT).contains(query.toLowerCase())
                         || (prog != null && prog.toLowerCase().contains(query.toLowerCase()));
             }
-            rows.get(i).root.setVisibility(show ? VISIBLE : GONE);
             if (show) visible.add(i);
         }
+        adapter.notifyDataSetChanged();
     }
 
     private void applyModeTabs() {
@@ -598,23 +667,15 @@ public final class ChannelPanel extends FrameLayout {
         }
     }
 
-    private void applyHint() {
-    }
-
-    private void scrollToSelected(boolean smooth) {
-        if (selected < 0 || selected >= rows.size()) return;
-        final View v = rows.get(selected).root;
-        if (v.getVisibility() != VISIBLE) return;
-        final int target = v.getTop() - scroll.getHeight() / 2 + v.getHeight() / 2;
-        if (smooth) {
-            scroll.smoothScrollTo(0, Math.max(0, target));
-        } else {
-            scroll.post(new Runnable() {
-                @Override public void run() {
-                    scroll.scrollTo(0, Math.max(0, target));
-                }
-            });
-        }
+    /** 把选中行滚到列表中部。 */
+    private void scrollToSelected() {
+        final int pos = visible.indexOf(selected);
+        if (pos < 0) return;
+        list.post(new Runnable() {
+            @Override public void run() {
+                list.setSelectionFromTop(pos, Math.max(0, list.getHeight() / 2 - (int) (50 * k)));
+            }
+        });
     }
 
     private void applySelection() {
@@ -622,16 +683,7 @@ public final class ChannelPanel extends FrameLayout {
             settingsView.setBackground(settingsSelected ? highlight() : null);
             settingsView.setTextColor(settingsSelected ? 0xFFFFFFFF : 0xFF9DB2D6);
         }
-        for (int i = 0; i < rows.size(); i++) {
-            Row r = rows.get(i);
-            boolean on = (i == selected) && !settingsSelected;
-            r.root.setBackground(on ? highlight() : null);
-            r.no.setTextColor(on ? 0xFFFFFFFF : 0xFFAEB8C8);
-            r.name.setTextColor(on ? 0xFFFFFFFF : 0xFFE8EDF5);
-            r.sub.setTextColor(on ? 0xFFD3DBE8 : 0xFF7E8899);
-            r.program.setTextColor(on ? 0xFFD3DBE8 : 0xFF8A94A6);
-            r.next.setTextColor(on ? 0xFF8A94A6 : 0xFF5A6476);
-        }
+        adapter.notifyDataSetChanged();
     }
 
     private GradientDrawable highlight() {
@@ -651,6 +703,7 @@ public final class ChannelPanel extends FrameLayout {
             return;
         }
         final int idx = selected;
+        if (!visible.contains(idx)) return; // 空分组 / 搜索无结果
         close();
         if (callback != null) callback.onConfirm(idx);
     }

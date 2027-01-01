@@ -15,8 +15,8 @@ android {
         // 「点开内置服务就闪退」的根因。targetSdk 28 走旧域，允许 execmem。
         // 对本 App 无副作用：没用到 scoped storage / 前台服务 / 通知渠道。
         targetSdk 28
-        versionCode 41
-        versionName "2.1.1"
+        versionCode 52
+        versionName "2.1.1-fix14"
 
         ndk {
             // 真机电视/手机都是 ARM；x86_64 仅模拟器用，砍掉省 50MB 包体
@@ -26,7 +26,8 @@ android {
             cmake {
                 // nodejs-bridge 用到 STL（std::map 等），跟随 c++_shared 打包
                 arguments '-DANDROID_STL=c++_shared'
-                cppFlags '-std=c++17'
+                // libnode 自带的 V8 头文件用到 concept/requires，必须 C++20
+                cppFlags '-std=c++20'
             }
         }
     }
@@ -72,4 +73,7 @@ dependencies {
     // 仅引入 androidx.core 的 FileProvider：App 自更新时把 APK 以 content:// 交给系统安装器。
     // 这是 Google 官方库、非第三方，除 FileProvider 外不用它的任何能力。
     implementation 'androidx.core:core:1.13.1'
+    // 直播源频道走原生硬件解码，网页里的 hls.js 在电视 CPU 上跑不动高码率
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.11.1'
 }

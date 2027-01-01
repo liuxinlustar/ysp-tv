@@ -82,8 +82,6 @@ public final class Updater {
 
     /** 手动检查（设置里点「检查更新」）。 */
     public static void checkNow(final Activity act, final Listener l, final boolean silent) {
-        prefs(act.getApplicationContext())
-                .edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply();
         if (!busy.compareAndSet(false, true)) return;
         pool.execute(new Runnable() {
             @Override public void run() {
@@ -103,6 +101,11 @@ public final class Updater {
                         Log.w(TAG, "raw fallback failed", t2);
                     }
                 }
+                // 查成功才记时间，否则一次断网就会让自动检查停一整天
+                if (latest != null) {
+                    prefs(act.getApplicationContext())
+                            .edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply();
+                }
                 final String fLatest = latest;
                 final String fNotes = notes;
                 final String fErr = err != null ? err : (latest == null ? "网络不通" : null);
@@ -117,7 +120,7 @@ public final class Updater {
                         String cur = currentVersion(act.getApplicationContext());
                         if (isSame(fLatest, cur)
                                 || !isNewer(fLatest, cur)
-                                || isSkipped(act.getApplicationContext(), fLatest)) {
+                                || (silent && isSkipped(act.getApplicationContext(), fLatest))) {
                             if (!silent) l.onUpdateDone(true, "已是最新版本 " + cur);
                             return;
                         }
@@ -166,16 +169,13 @@ public final class Updater {
         File zipFile = new File(ctx.getFilesDir(), "iptv-update.zip");
 
         // 1. 下载（github.com 直链失败走 codeload）
-        byte[] zipBytes;
+        //    直接写文件：几十 MB 的包整个放内存里，电视盒子容易 OOM
         try {
-            zipBytes = download(ZIP_PRIMARY + tag + ".zip");
+            downloadTo(ZIP_PRIMARY + tag + ".zip", zipFile);
         } catch (Throwable primary) {
             Log.w(TAG, "primary download failed, fallback", primary);
-            zipBytes = download(ZIP_FALLBACK + tag);
+            downloadTo(ZIP_FALLBACK + tag, zipFile);
         }
-        FileOutputStream fo = new FileOutputStream(zipFile);
-        fo.write(zipBytes);
-        fo.close();
 
         // 2. 解压到临时目录（源码 zip 顶层带 iptv-<版本>/ 前缀，剥掉）
         rmdir(tmpDir);
@@ -191,26 +191,26 @@ public final class Updater {
             throw new Exception("包内没有 app.js，源不完整");
         }
 
-        // 3. 搬走要保留的目录（node_modules 源码 zip 里没有；缓存目录可留可不留）
-        File keepNm = new File(tmpDir, "_node_modules");
-        if (new File(codeDir, "node_modules").exists()) {
-            if (!new File(codeDir, "node_modules").renameTo(keepNm)) {
-                throw new Exception("node_modules 迁移失败");
-            }
+        // 3. 源码包不带 node_modules，沿用现有的；新版若多了依赖就不能只换代码
+        String missing = missingDependency(src, new File(codeDir, "node_modules"));
+        if (missing != null) {
+            rmdir(tmpDir);
+            zipFile.delete();
+            throw new Exception("新版本需要额外依赖 " + missing + "，请等待应用整包更新");
         }
 
-        // 4. 换目录
+        // 4. 换目录；任何一步失败都退回旧代码
         File oldDir = new File(ctx.getFilesDir(), "iptv-old");
         rmdir(oldDir);
         if (!codeDir.renameTo(oldDir)) throw new Exception("旧代码目录改名失败");
         if (!src.renameTo(codeDir)) {
-            // 失败回滚
             oldDir.renameTo(codeDir);
-            if (keepNm.exists()) keepNm.renameTo(new File(codeDir, "node_modules"));
             throw new Exception("新代码目录就位失败");
         }
-        if (keepNm.exists()) {
-            keepNm.renameTo(new File(codeDir, "node_modules"));
+        if (!new File(oldDir, "node_modules").renameTo(new File(codeDir, "node_modules"))) {
+            rmdir(codeDir);
+            oldDir.renameTo(codeDir);
+            throw new Exception("node_modules 迁移失败");
         }
         rmdir(oldDir);
         rmdir(tmpDir);
@@ -218,6 +218,28 @@ public final class Updater {
 
         NodeRunner.markUpdatedCode(ctx, "-upd");
         return "已更新到 " + tag + "，重启应用生效";
+    }
+
+    /** 新版 package.json 里声明、但本机 node_modules 没有的第一个依赖；都有则返回 null。 */
+    private static String missingDependency(File src, File nodeModules) throws Exception {
+        FileInputStream in = new FileInputStream(new File(src, "package.json"));
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try {
+            byte[] buf = new byte[8192];
+            int k;
+            while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
+        } finally {
+            in.close();
+        }
+        org.json.JSONObject deps = new org.json.JSONObject(
+                new String(bo.toByteArray(), StandardCharsets.UTF_8)).optJSONObject("dependencies");
+        if (deps == null) return null;
+        java.util.Iterator<String> it = deps.keys();
+        while (it.hasNext()) {
+            String name = it.next();
+            if (!new File(nodeModules, name).isDirectory()) return name;
+        }
+        return null;
     }
 
     // ===================== 版本工具 =====================
@@ -307,6 +329,21 @@ public final class Updater {
     }
 
     private static byte[] download(String url) throws Exception {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        copyUrl(url, bo);
+        return bo.toByteArray();
+    }
+
+    private static void downloadTo(String url, File file) throws Exception {
+        FileOutputStream fo = new FileOutputStream(file);
+        try {
+            copyUrl(url, fo);
+        } finally {
+            fo.close();
+        }
+    }
+
+    private static void copyUrl(String url, java.io.OutputStream out) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(TIMEOUT_MS);
         c.setReadTimeout(TIMEOUT_MS * 6);
@@ -318,17 +355,16 @@ public final class Updater {
         if (code == 301 || code == 302) {
             String loc = c.getHeaderField("Location");
             c.disconnect();
-            return download(loc); // 手动跟进跨协议重定向
+            copyUrl(loc, out); // 手动跟进跨协议重定向
+            return;
         }
         if (code != 200) throw new Exception("HTTP " + code + " " + url);
         InputStream in = c.getInputStream();
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
         byte[] buf = new byte[65536];
         int k;
-        while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
+        while ((k = in.read(buf)) > 0) out.write(buf, 0, k);
         in.close();
         c.disconnect();
-        return bo.toByteArray();
     }
 
     private static void unzip(InputStream in, File dst) throws Exception {
@@ -391,6 +427,7 @@ public final class Updater {
                 .setMessage(sb.toString())
                 .setPositiveButton("立即更新", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
+                        toast(act, "正在下载更新，完成后会提示重启…");
                         applyUpdate(act, latest, new Listener() {
                             @Override public void onUpdateAvailable(String c, String lt, String n) {}
 
@@ -446,6 +483,8 @@ public final class Updater {
             am.set(android.app.AlarmManager.RTC,
                     System.currentTimeMillis() + 500, pi);
         }
+        // Node 跑在独立进程里，只重启主进程的话旧代码会一直跑下去
+        act.stopService(new android.content.Intent(act, IptvNodeService.class));
         act.finishAffinity();
         new Thread(new Runnable() {
             @Override public void run() {

@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.os.Binder;
 import android.os.IBinder;
 
 import java.io.File;
@@ -23,7 +24,21 @@ public class IptvNodeService extends Service {
 
     private static final String RESULT_FILE = "node-result.txt";
 
-    @Override public IBinder onBind(Intent intent) { return null; }
+    /** 本进程是否已经起过 Node（Node 运行时一个进程只能起一次）。 */
+    private static volatile boolean booted;
+
+    /**
+     * 必须返回非空 Binder：返回 null 时系统不会建立连接，主进程的
+     * onServiceDisconnected 永远不触发，也就感知不到本进程崩溃。
+     */
+    @Override public IBinder onBind(Intent intent) { return new Binder(); }
+
+    /** Node 无法在进程内停止，关闭服务 = 结束整个 :iptv 进程，端口和内存才会真正释放。 */
+    @Override public void onDestroy() {
+        super.onDestroy();
+        stopForeground(true);
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -58,6 +73,13 @@ public class IptvNodeService extends Service {
             // 前台化失败不阻断服务本身，退回普通后台服务；原因落盘供设置页查看
             writeResult(app, "fg-fail: " + t, "node-fg.txt");
         }
+        // 主界面每次打开都会 startService；服务已在跑就直接回报成功，
+        // 不重复起心跳线程、申请唤醒锁、清空正在写的日志
+        if (booted) {
+            writeResult(app, "ok");
+            return START_NOT_STICKY;
+        }
+        booted = true;
         // 每次启动清空 Node 日志，设置页「查看内置服务日志」看的就是这一轮
         try { new FileOutputStream(new File(app.getFilesDir(), "node.log")).close(); }
         catch (Throwable ignored) {}
@@ -84,6 +106,7 @@ public class IptvNodeService extends Service {
         new Thread(new Runnable() {
             @Override public void run() {
                 String err = NodeRunner.startSync(app);
+                if (err != null) booted = false;
                 writeResult(app, err == null ? "ok" : "error: " + err);
             }
         }, "ysp-node-boot").start();

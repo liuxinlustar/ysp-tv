@@ -12,6 +12,11 @@ import java.util.List;
  */
 public final class Channel {
 
+    /** 已从央视频网页频道列表里撤下、但流还在的台；流编号在 inject.js 的 UNLISTED 里。 */
+    private static final java.util.Set<String> UNLISTED = new java.util.HashSet<>(
+            java.util.Arrays.asList("600190407", "600190401", "600190403", "600190400",
+                    "600190406", "600190737"));
+
     /** 台号（1..48），用于频道列表和换台遮罩显示。 */
     public final int no;
     /** 显示名，如 "CCTV-1 综合" / "湖南卫视"。 */
@@ -49,9 +54,18 @@ public final class Channel {
         return extUrl != null;
     }
 
+    /** 央视频网页上完全没有的台，只能靠内置服务的省台线路。 */
+    public boolean lineOnly() {
+        return "600190408".equals(pid);    // 甘肃卫视
+    }
+
     /** 主源：外部 m3u8 直链，或央视频网页直播页。 */
     public String primaryUrl() {
         if (extUrl != null) return extUrl;
+        if (UNLISTED.contains(pid)) {
+            // 网页带着不认识的 pid 会报错卡死：借北京卫视的页面打开，注入脚本再按 # 后的 pid 换过去
+            return "https://www.yangshipin.cn/tv/home?pid=600002309#ysp=" + pid;
+        }
         return "https://www.yangshipin.cn/tv/home?pid=" + pid;
     }
 
@@ -139,7 +153,7 @@ public final class Channel {
         l.add(new Channel(21, "山西卫视",     "600190407", null));
         l.add(new Channel(22, "内蒙古卫视",   "600190401", null));
         l.add(new Channel(23, "辽宁卫视",     "600002505", null));
-        l.add(new Channel(24, "吉林卫视",     "600190405", null));
+        l.add(new Channel(24, "吉林卫视",     "610007058", null));
         l.add(new Channel(25, "黑龙江卫视",   "600002498", null));
         l.add(new Channel(26, "东方卫视",     "600002483", null)); // 上海
         l.add(new Channel(27, "江苏卫视",     "600002521", null));

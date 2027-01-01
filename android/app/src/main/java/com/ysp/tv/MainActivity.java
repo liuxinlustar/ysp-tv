@@ -8,6 +8,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.ServiceConnection;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.net.Uri;
@@ -30,6 +31,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -67,6 +69,8 @@ public class MainActivity extends Activity {
 
     /** 出画面超时：20 秒没画面就切备用源。 */
     private static final long SWITCH_TIMEOUT_MS = 20_000L;
+    /** 网页从零加载时的换台超时。 */
+    private static final long COLD_TIMEOUT_MS = 45_000L;
 
     /** 播放器确实在加载（已挂片源/在缓冲）时，额外宽限的时间。 */
     private static final long EXTRA_WAIT_MS = 10_000L;
@@ -100,7 +104,23 @@ public class MainActivity extends Activity {
 
     private List<Channel> channels;
     private EpgManager epg;
-    private IptvSource iptv = new IptvSource();
+    private IptvSource iptv;
+    /** 直播源频道的原生播放器，盖在 WebView 上面。 */
+    private NativePlayer nativePlayer;
+    /** 原生播不了、改由网页播放器接手的地址；只对当前这一次换台有效。 */
+    private String webOnlyUrl = "";
+    /** 内置服务启动轮次：重开 / 关闭后，上一轮遗留的轮询据此作废。 */
+    private int bootGen = 0;
+    /** 本机 1905 端口已在监听。 */
+    private boolean localReady = false;
+    /** 首轮抓源期间频道会分批出现，要密集刷新直到列表稳定。 */
+    private boolean settling = false;
+    private int settleRounds = 0;
+    private int unchangedRounds = 0;
+    private int nodeCrashes = 0;
+    private long lastNodeCrashAt = 0L;
+    /** 退到后台时停掉了播放，回来要重新起播。 */
+    private boolean stoppedPlayback = false;
     /** 播放器页（assets/player.html）待播放的 m3u8 地址。 */
     private String pendingPlayUrl = null;
     /** 当前 WebView 是否在播放器页（而不是央视频网页）。 */
@@ -120,6 +140,9 @@ public class MainActivity extends Activity {
     private boolean stuck = false;
     private boolean jsReady = false;
     private long ignorePlayingUntil = 0L;
+    /** 换台指令还没被网页执行：此时收到的「在播」说的是上一个台。 */
+    private boolean webPending = false;
+    private int webToken = 0;
     private long lastZapAt = 0L;
     private String domProgram = "";
     /** 网页上报的播放器加载进度，用来区分「在缓冲」和「彻底没动静」。 */
@@ -191,7 +214,7 @@ public class MainActivity extends Activity {
     private boolean isYoushiNotice211Pending() {
         try {
             PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
-            return "2.1.1".equals(info.versionName)
+            return info.versionName.startsWith("2.1.1")
                     && !getSharedPreferences("ysp_tv_prefs", MODE_PRIVATE)
                             .getBoolean("youshi_notice_2_1_1_shown", false);
         } catch (Throwable t) {
@@ -359,6 +382,8 @@ public class MainActivity extends Activity {
         goFullscreen();
 
         channels = new ArrayList<>(Channel.all());
+        iptv = new IptvSource(this);
+        IptvSource.server(this); // 载入已保存的服务器地址
         injectJs = readAsset("inject.js");
         buildUserAgent();
 
@@ -367,6 +392,49 @@ public class MainActivity extends Activity {
 
         web = new WebView(this);
         root.addView(web, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        nativePlayer = new NativePlayer(this, desktopUa, new NativePlayer.Listener() {
+            @Override public void onStarted() {
+                ui.removeCallbacks(lineTimeout);
+                Channel ch = channels.get(currentIndex);
+                if (!ch.isExternal()) Lines.markGood(MainActivity.this, ch, pendingPlayUrl);
+                onPictureReady();
+                // 网页还没加载过：等画面稳了在后台备好，之后换到网页频道才快
+                if (!webWarm) ui.postDelayed(warmWeb, 4000);
+            }
+
+            @Override public void onStalling(String url) {
+                if (!url.equals(pendingPlayUrl)) return;
+                if (!channels.get(currentIndex).isExternal()) lineFailed("stalling");
+            }
+
+            @Override public void onVideoHeight(final String url, final int height) {
+                // 不在播放器自己的回调里拆播放器
+                ui.post(new Runnable() {
+                    @Override public void run() { lineTooLow(url, height); }
+                });
+            }
+
+            @Override public void onLoading() {
+                lastHasSrc = true;
+                lastReadyState = 1;
+            }
+
+            @Override public void onFailed(String url, boolean tryWeb) {
+                if (!url.equals(pendingPlayUrl)) return;
+                if (!channels.get(currentIndex).isExternal()) {
+                    lineFailed("error");
+                } else if (tryWeb) {
+                    webOnlyUrl = url;
+                    nativePlayer.stop();
+                    navigateExternal(channels.get(currentIndex));
+                } else {
+                    onExternalFatal(url);
+                }
+            }
+        });
+        root.addView(nativePlayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 触屏手势层：盖在 WebView 之上（网页自身不需要接收触摸），
@@ -578,34 +646,39 @@ public class MainActivity extends Activity {
 
     /** 正式启动：拉节目单 + 恢复上次频道。 */
     private void start() {
-        // 后台把 48 个台的节目单拉一遍，随后每 10 分钟刷新
-        ui.post(new Runnable() {
-            @Override public void run() {
-                epg.refreshAll(channels);
-            }
-        });
+        // 48 个台的节目单等首台出画面后再拉（一直没画面就半分钟后拉），免得和起播抢 CPU、抢网络；
+        // 随后每 10 分钟刷新
+        ui.postDelayed(firstEpg, 30_000L);
         epgTick = new Runnable() {
             @Override public void run() {
+                ui.removeCallbacks(this);
                 epg.refreshAll(channels);
                 // 每 10 分钟随节目单一并重拉播放列表（本机服务内容也会变化）
-                iptv.refresh(iptvListener);
+                if (!settling) iptv.refresh(iptvListener);
                 ui.postDelayed(this, 10 * 60 * 1000L);
             }
         };
         ui.postDelayed(epgTick, 10 * 60 * 1000L);
 
         // 上次看的频道：按 pid 恢复（外部源刷新后下标会变，pid 稳定）
-        String lastPid = Favorites.lastPid(this);
-        int last = -1;
-        for (int i = 0; i < channels.size(); i++) {
-            if (channels.get(i).pid.equals(lastPid)) { last = i; break; }
+        // 直播源的台要等缓存列表读出来才找得到，先读缓存再决定播哪个。
+        final String lastPid = Favorites.lastPid(this);
+        final boolean lastExternal = lastPid.startsWith("iptv:");
+        if (!lastExternal) switchTo(Math.max(0, indexOfPid(lastPid)));
+        if (externalAvailable()) {
+            iptv.loadCache(new IptvSource.Listener() {
+                @Override public void onLoaded(boolean ok, boolean changed,
+                                               List<Channel> list, String message) {
+                    if (isFinishing()) return;
+                    if (!list.isEmpty()) applyExternal(list);
+                    if (lastExternal) switchTo(Math.max(0, indexOfPid(lastPid)));
+                    bootIptvWhenQuiet();
+                }
+            });
+        } else {
+            if (lastExternal) switchTo(0);
+            bootIptvWhenQuiet();
         }
-        if (last < 0) last = 0;
-        switchTo(last);
-
-        // 内置 iptv 服务（Node.js 嵌入运行）：启动→就绪→拉播放列表；
-        // 用户改指外部服务器时直接拉。首次启动要解压 40+MB，静默后台跑。
-        bootIptvService();
 
         // 静默检查服务更新（24h 限频；有新版弹窗提示）
         ui.postDelayed(new Runnable() {
@@ -622,6 +695,35 @@ public class MainActivity extends Activity {
         }, 15_000);
     }
 
+    private int indexOfPid(String pid) {
+        for (int i = 0; i < channels.size(); i++) {
+            if (channels.get(i).pid.equals(pid)) return i;
+        }
+        return -1;
+    }
+
+    /** 直播源是否可用：指向外部服务器，或内置服务已开启。 */
+    private boolean externalAvailable() {
+        return !IptvSource.isLocal(this) || BuiltinService.enabled(this);
+    }
+
+    /** 用新的直播源列表替换旧的，正在看的台和列表里选中的台都保持不变。 */
+    private void applyExternal(List<Channel> list) {
+        Channel cur = channels.get(currentIndex);
+        String selected = panel.selectedPid();
+        channels.clear();
+        channels.addAll(Channel.all());
+        channels.addAll(list);
+        int at = indexOfPid(cur.pid);
+        if (at < 0) {
+            // 新列表里没有正在看的台：留着它，别让下标指到别的台上
+            channels.add(cur);
+            at = channels.size() - 1;
+        }
+        currentIndex = at;
+        panel.reloadChannels(selected);
+    }
+
     /** App 整包自更新检查结果。 */
     private final AppUpdater.Listener appUpdListener = new AppUpdater.Listener() {
         @Override public void onUpdateAvailable(String current, String latest, String body, String apkName) {
@@ -630,15 +732,66 @@ public class MainActivity extends Activity {
         }
 
         @Override public void onDone(boolean ok, String message) {
-            if (!ok && !isFinishing()) {
-                Toast.makeText(MainActivity.this,
-                        "检查应用更新失败：" + message, Toast.LENGTH_SHORT).show();
-            }
+            if (isFinishing()) return;
+            Toast.makeText(MainActivity.this,
+                    ok ? message : "检查应用更新失败：" + message, Toast.LENGTH_SHORT).show();
         }
     };
 
+    /**
+     * 内置服务启动和抓频道要占一两分钟 CPU，和网页首台抢在一起两边都慢。
+     * 首台走网页时，等画面出来再启动它；首台本身要靠它的，立即启动。
+     */
+    private void bootIptvWhenQuiet() {
+        Channel cur = channels.get(currentIndex);
+        if (!waiting || cur.lineOnly() || needsLocalNode(cur)
+                || !IptvSource.isLocal(this) || !BuiltinService.enabled(this)) {
+            bootIptvService();
+            return;
+        }
+        bootPending = true;
+        ui.postDelayed(bootIptvNow, 40_000L);       // 一直没画面也不能不启动
+    }
+
+    /** 正在加载启动页和它的脚本，这段直接用缓存。在 WebView 的后台线程里读写。 */
+    private volatile boolean staticPhase = false;
+    /** 本次启动之前，网页连续几次没出画面；-1 表示这次已经出过画面。 */
+    private int webFails = -1;
+    /** 本次启动联网核对过网页版本。 */
+    private boolean freshStart = false;
+
+    private boolean epgPending = true;
+    private final Runnable firstEpg = new Runnable() {
+        @Override public void run() {
+            if (!epgPending || isFinishing()) return;
+            epgPending = false;
+            epg.refreshAll(channels);
+        }
+    };
+
+    private boolean bootPending = false;
+    private final Runnable bootIptvNow = new Runnable() {
+        @Override public void run() {
+            if (!bootPending || isFinishing()) return;
+            bootPending = false;
+            bootIptvService();
+        }
+    };
+
+    /** 推迟中的内置服务改到 delay 毫秒后启动。 */
+    private void hurryIptv(long delay) {
+        if (!bootPending) return;
+        ui.removeCallbacks(bootIptvNow);
+        ui.postDelayed(bootIptvNow, delay);
+    }
+
     /** 启动内置 Node 服务（独立 :iptv 进程）并等就绪后拉播放列表。 */
     private void bootIptvService() {
+        bootPending = false;
+        if (stoppedPlayback) {       // 在后台不许启动服务，回到前台再说
+            bootPending = true;
+            return;
+        }
         if (!IptvSource.isLocal(this)) {
             iptv.refresh(iptvListener);
             return;
@@ -668,106 +821,163 @@ public class MainActivity extends Activity {
         }
         // v1.5：Node 跑在独立 :iptv 进程里——就算 libnode.so native 崩溃，
         // 死的也只是子进程，主界面照常可用，不再整体闪退。
+        final int gen = ++bootGen;
+        localReady = false;
         File res = IptvNodeService.resultFile(this);
         if (res.exists()) res.delete();
-        startService(new Intent(this, IptvNodeService.class));
+        try {
+            startService(new Intent(this, IptvNodeService.class));
+        } catch (IllegalStateException e) {
+            Log.w(TAG, "start iptv service refused: " + e);
+            bootPending = true;
+            return;
+        }
+        unbindNode();
         nodeConn = new ServiceConnection() {
             @Override public void onServiceConnected(ComponentName n, IBinder b) { }
             @Override public void onServiceDisconnected(ComponentName n) {
-                // :iptv 进程死亡（几乎必然是 libnode native 崩溃）
-                nodeConn = null;
-                BuiltinService.setEnabled(MainActivity.this, false);
-                Toast.makeText(MainActivity.this,
-                        "内置直播源服务在本机无法运行（服务进程已退出），开关已自动关闭。"
-                                + "可在「直播源设置 → 修改直播源地址」填局域网服务器的地址",
-                        Toast.LENGTH_LONG).show();
+                if (gen == bootGen) onNodeDied();
             }
         };
         bindService(new Intent(this, IptvNodeService.class), nodeConn,
                 Context.BIND_AUTO_CREATE);
-        pollNodeResult(0);
+        pollNodeResult(gen, 0);
     }
 
-    /** 轮询子进程写入的启动结果（解压 43MB 可能要几十秒）。 */
-    private void pollNodeResult(final int n) {
+    private void unbindNode() {
+        if (nodeConn == null) return;
+        try { unbindService(nodeConn); } catch (Throwable ignored) {}
+        nodeConn = null;
+    }
+
+    /**
+     * :iptv 进程意外退出。电视内存紧张时系统回收它很常见，先自动拉起；
+     * 短时间内连续死掉才认定本机跑不了，关掉开关。
+     */
+    private void onNodeDied() {
+        unbindNode();   // 不解绑的话系统会重建一个没有 Node 的空进程
+        bootGen++;
+        localReady = false;
+        settling = false;
+        if (isFinishing()) return;
+        long now = SystemClock.elapsedRealtime();
+        nodeCrashes = now - lastNodeCrashAt > 10 * 60 * 1000L ? 1 : nodeCrashes + 1;
+        lastNodeCrashAt = now;
+        if (nodeCrashes < 3) {
+            final int gen = bootGen;
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (gen == bootGen) bootIptvService();
+                }
+            }, 3000);
+            return;
+        }
+        localBootFailed("内置直播源服务在本机无法运行（服务进程反复退出），开关已自动关闭。"
+                + "可在「直播源设置 → 修改直播源地址」填局域网服务器的地址", true);
+    }
+
+    /** 内置服务没起来：收起进度框、提示原因，正等着它的频道也别再干等。 */
+    private void localBootFailed(String msg, boolean disable) {
+        if (disable) {
+            BuiltinService.setEnabled(this, false);
+            stopNode();
+        }
+        hideProgress();
+        if (!stoppedPlayback) Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        if (waiting && (needsLocalNode(channels.get(currentIndex))
+                || channels.get(currentIndex).lineOnly())) {
+            fail("内置直播源服务未运行，按 OK 选其它频道");
+        }
+    }
+
+    /** 停掉内置服务。必须先解绑，仍有绑定时 stopService 不会真正停止服务。 */
+    private void stopNode() {
+        bootPending = false;
+        bootGen++;
+        localReady = false;
+        settling = false;
+        unbindNode();
+        stopService(new Intent(this, IptvNodeService.class));
+    }
+
+    /** 该频道的播放地址由本机内置服务提供。 */
+    private boolean needsLocalNode(Channel ch) {
+        return ch.isExternal() && ch.extUrl.startsWith(IptvSource.LOCAL_SERVER);
+    }
+
+    /** 轮询子进程写入的启动结果（解压 43MB 在慢设备上可能要几分钟）。 */
+    private void pollNodeResult(final int gen, final int n) {
         ui.postDelayed(new Runnable() {
             @Override public void run() {
-                if (isFinishing()) return;
-                File res = IptvNodeService.resultFile(MainActivity.this);
-                if (res.exists()) {
-                    String text = "";
-                    try {
-                        FileInputStream in = new FileInputStream(res);
-                        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                        byte[] b = new byte[2048];
-                        int k;
-                        while ((k = in.read(b)) > 0) bo.write(b, 0, k);
-                        in.close();
-                        text = new String(bo.toByteArray(), StandardCharsets.UTF_8).trim();
-                    } catch (Throwable ignored) {
-                    }
+                if (isFinishing() || gen != bootGen) return;
+                if (IptvNodeService.resultFile(MainActivity.this).exists()) {
+                    String text = readSmallFile("node-result.txt");
                     if ("ok".equals(text)) {
                         showProgress(40, "Node 已启动，等待服务监听…");
-                        pollLocalReady(0);
+                        pollLocalReady(gen, 0);
+                    } else if (text.startsWith("error")) {
+                        localBootFailed("内置直播源服务启动失败：" + text
+                                + "。可在设置里改用局域网服务器地址", true);
                     } else {
-                        BuiltinService.setEnabled(MainActivity.this, false);
-                        Toast.makeText(MainActivity.this,
-                                "内置直播源服务启动失败：" + text
-                                        + "。可在设置里改用局域网服务器地址",
-                                Toast.LENGTH_LONG).show();
+                        pollNodeResult(gen, n + 1);   // 恰好读到写了一半的文件
                     }
                     return;
                 }
-                if (n < 90) {
-                    pollNodeResult(n + 1);          // 每秒查一次，最长 90 秒
+                if (n < 1200) {
+                    pollNodeResult(gen, n + 1);       // 每 0.5 秒查一次，最长 10 分钟
                 } else {
-                    Toast.makeText(MainActivity.this,
-                            "内置直播源服务迟迟未完成启动，稍后在「直播源」页签手动刷新",
-                            Toast.LENGTH_LONG).show();
+                    localBootFailed("内置直播源服务迟迟未完成启动，请到设置里重新开启", false);
                 }
             }
-        }, 1000);
+        }, 500);
     }
 
-    private static final int READY_MAX_TRIES = 100;  // 3s x 100 = 5 分钟（首次解压+抓源耗时较长）
+    private static final int READY_MAX_TRIES = 300;  // 1s x 300 = 5 分钟
 
-    /** 轮询本机服务是否已监听（首次启动 node 初始化要几秒到几十秒）。 */
-    private void pollLocalReady(final int n) {
+    /** 等本机服务开始监听。只探端口，不请求播放列表：那会让服务每次都重新生成一遍。 */
+    private void pollLocalReady(final int gen, final int n) {
         Thread t = new Thread(new Runnable() {
             @Override public void run() {
                 boolean up = false;
+                java.net.Socket sock = new java.net.Socket();
                 try {
-                    java.net.HttpURLConnection c =
-                            (java.net.HttpURLConnection) new java.net.URL(
-                                    IptvSource.LOCAL_SERVER + "/interface.m3u")
-                                    .openConnection();
-                    c.setConnectTimeout(2500);
-                    c.setReadTimeout(2500);
-                    int code = c.getResponseCode();
-                    c.disconnect();
-                    up = code >= 200 && code < 500; // 任何 HTTP 应答都算服务在跑
-                } catch (Throwable ignored) {}
+                    sock.connect(new java.net.InetSocketAddress("127.0.0.1", 1905), 1000);
+                    up = true;
+                } catch (Throwable ignored) {
+                } finally {
+                    try { sock.close(); } catch (Throwable ignored) {}
+                }
                 final boolean fup = up;
-                final int fn = n;
                 ui.post(new Runnable() {
                     @Override public void run() {
-                        if (isFinishing()) return;
+                        if (isFinishing() || gen != bootGen) return;
                         if (fup) {
-                            showProgress(70, "服务已监听，正在加载频道…");
-                            iptv.refresh(iptvListener);
-                        } else if (fn < READY_MAX_TRIES) {
-                            ui.postDelayed(() -> pollLocalReady(fn + 1), 3000);
+                            onLocalReady();
+                        } else if (n < READY_MAX_TRIES) {
+                            ui.postDelayed(() -> pollLocalReady(gen, n + 1), 1000);
                         } else {
-                            Toast.makeText(MainActivity.this,
-                                    "内置直播源服务未就绪，稍后在「直播源」页签手动刷新",
-                                    Toast.LENGTH_LONG).show();
+                            localBootFailed("内置直播源服务未就绪，可在设置里查看服务日志", false);
                         }
                     }
                 });
             }
-        }, "ysp-ready-" + n);
+        }, "ysp-ready");
         t.setDaemon(true);
         t.start();
+    }
+
+    private void onLocalReady() {
+        localReady = true;
+        localReadyAt = SystemClock.uptimeMillis();
+        settling = true;
+        settleRounds = 0;
+        unchangedRounds = 0;
+        showProgress(70, "服务已就绪，正在抓取频道…");
+        iptv.refresh(iptvListener);
+        Lines.probe(this);
+        // 开机恢复的是直播源频道：之前在等服务，现在可以真正起播了
+        Channel cur = channels.get(currentIndex);
+        if (waiting && (needsLocalNode(cur) || cur.lineOnly())) switchTo(currentIndex);
     }
 
     /** 服务更新检查结果。 */
@@ -778,52 +988,63 @@ public class MainActivity extends Activity {
         }
 
         @Override public void onUpdateDone(boolean ok, String message) {
-            if (!ok && !isFinishing()) {
-                Toast.makeText(MainActivity.this,
-                        "检查服务更新失败：" + message, Toast.LENGTH_SHORT).show();
-            }
+            if (isFinishing()) return;
+            Toast.makeText(MainActivity.this,
+                    ok ? message : "检查服务更新失败：" + message, Toast.LENGTH_SHORT).show();
         }
     };
 
     /** 外部直播源加载完成：合并进频道清单并重建列表。 */
     private final IptvSource.Listener iptvListener = new IptvSource.Listener() {
-        @Override public void onLoaded(boolean ok, List<Channel> list, String message) {
+        @Override public void onLoaded(boolean ok, boolean changed,
+                                       List<Channel> list, String message) {
+            if (isFinishing()) return;
+            // 内置服务没开时本机端口当然连不上；刚关掉时晚到的结果也不要
+            if (!externalAvailable()) return;
+
+            boolean gotNew = ok && changed && !list.isEmpty();
+            if (gotNew) {
+                applyExternal(list);
+                showProgress(100, "已加载 " + list.size() + " 个频道");
+            }
+            if (settling) {
+                settle(gotNew);
+                return;
+            }
+            if (stoppedPlayback) return;       // 别把提示弹到别的应用上
             if (!ok) {
-                // 内置服务没开时本机 1905 端口当然连不上，不要反复弹失败提示
-                if (IptvSource.isLocal(MainActivity.this)
-                        && !BuiltinService.enabled(MainActivity.this)) {
-                    return;
-                }
                 Toast.makeText(MainActivity.this,
                         "直播源刷新失败：" + message, Toast.LENGTH_SHORT).show();
-                return;
-            }
-            if (list.isEmpty() && IptvSource.isLocal(MainActivity.this)
-                    && emptyRetries < 10) {
-                // 全新安装后首轮抓取要几分钟，播放列表会暂时为空：30 秒后自动重试
-                emptyRetries++;
-                ui.postDelayed(new Runnable() {
-                    @Override public void run() {
-                        iptv.refresh(iptvListener);
-                    }
-                }, 30_000);
-                return;
-            }
-            emptyRetries = 0;
-            showProgress(100, "内置源就绪：" + list.size() + " 个频道");
-            channels.clear();
-            channels.addAll(Channel.all());
-            channels.addAll(list);
-            panel.reloadChannels();
-            if (!list.isEmpty()) {
+            } else if (gotNew) {
                 Toast.makeText(MainActivity.this,
-                        "直播源已加载：" + list.size() + " 个频道",
-                        Toast.LENGTH_SHORT).show();
+                        "直播源已加载：" + list.size() + " 个频道", Toast.LENGTH_SHORT).show();
             }
         }
     };
 
-    private int emptyRetries = 0;
+    /**
+     * 首轮抓源期间持续刷新：服务每抓到一批就更新一次列表。
+     * 还没有频道时 3 秒一次；有了之后 8 秒一次，连续约 2 分钟没变化就停。
+     */
+    private void settle(boolean gotNew) {
+        int external = channels.size() - Channel.all().size();
+        settleRounds++;
+        unchangedRounds = gotNew ? 0 : unchangedRounds + 1;
+        if ((external > 0 && unchangedRounds >= 15) || settleRounds >= 200) {
+            settling = false;
+            hideProgress();
+            if (!stoppedPlayback) Toast.makeText(this, external > 0
+                    ? "直播源已加载：" + external + " 个频道"
+                    : "直播源暂时没有抓到频道，可在设置里查看服务日志", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final int gen = bootGen;
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (settling && gen == bootGen) iptv.refresh(iptvListener);
+            }
+        }, external > 0 ? 8000 : 3000);
+    }
 
     @Override
     protected void onResume() {
@@ -832,10 +1053,49 @@ public class MainActivity extends Activity {
         if (web != null) {
             web.onResume();
             web.resumeTimers();
+            if (stoppedPlayback) {
+                stoppedPlayback = false;
+                switchTo(currentIndex);   // 直播要追到当前进度，重新起播
+                if (epgTick != null) ui.postDelayed(epgTick, 30_000L);
+                // 在后台时没启动成的内置服务，现在补上（出画面后会提前）
+                if (bootPending) {
+                    ui.removeCallbacks(bootIptvNow);
+                    ui.postDelayed(bootIptvNow, 40_000L);
+                }
+            }
         }
+        lastPlayAt = SystemClock.uptimeMillis();
+        ui.removeCallbacks(rescue);
+        ui.postDelayed(rescue, 5000);
         // 界面稳定存活一段时间后，才算这次启动成功（用于「上次启动异常」检测）
         ui.removeCallbacks(markBootOk);
         ui.postDelayed(markBootOk, BuiltinService.enabled(this) ? 90_000L : 20_000L);
+    }
+
+    /** 退到后台（按 HOME、电视待机）就停播，否则声音和流量会一直继续。 */
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // 能正常退到后台说明启动没问题，之后被系统回收不算「上次启动异常」
+        CrashGuard.endBoot(this);
+        if (web == null || isFinishing() || channels == null) return;
+        stoppedPlayback = true;
+        waiting = false;
+        cancelWatchdog();
+        nativePlayer.stop();
+        if (epgTick != null) ui.removeCallbacks(epgTick);
+        final WebView w = web;
+        // 网页停播待命而不是只暂停：放掉解码器，回来时按换台处理，不用整页重新加载
+        w.evaluateJavascript("(function(){try{if(window.YSPPLAY)window.YSPPLAY.stop();"
+                + "if(window.__YSPTV&&window.__YSPTV.park)window.__YSPTV.park();"
+                + "var v=document.querySelectorAll('video');"
+                + "for(var i=0;i<v.length;i++)v[i].pause();}catch(e){}})()", value -> {
+            // 停掉页面定时器，免得注入脚本又把视频点播起来；期间已回到前台则不能停
+            if (stoppedPlayback && w == web) {
+                w.onPause();
+                w.pauseTimers();
+            }
+        });
     }
 
     /** 启动成功标记：清除 boot-pending，下次启动就不会再报「上次异常」。 */
@@ -859,23 +1119,28 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        if (watchdog != null) ui.removeCallbacks(watchdog);
-        if (epgTick != null) ui.removeCallbacks(epgTick);
-        ui.removeCallbacks(markBootOk);
+        // 时钟、节目单、各种轮询都挂在 ui 上，不清掉会一直持有已销毁的 Activity
+        ui.removeCallbacksAndMessages(null);
+        bootGen++;
+        if (progressDialog != null) {
+            try { progressDialog.dismiss(); } catch (Throwable ignored) {}
+            progressDialog = null;
+        }
         // 正常退出（走到 onDestroy）说明应用本身没出问题，别让下次启动误报「上次启动异常」。
         // 真正的崩溃/被系统杀掉不会走到这里，boot-pending 会留着，下次启动就能发现。
         CrashGuard.endBoot(this);
-        if (nodeConn != null) {
-            try { unbindService(nodeConn); } catch (Throwable ignored) {}
-            nodeConn = null;
-        }
+        if (nativePlayer != null) nativePlayer.stop();
+        unbindNode();
         if (epg != null) epg.shutdown();
+        if (iptv != null) iptv.shutdown();
         if (web != null) {
             try {
-                web.loadUrl("about:blank");
+                web.resumeTimers();   // pauseTimers 对整个进程生效，不恢复会冻住下一个界面
+                root.removeView(web);
                 web.destroy();
             } catch (Throwable ignored) {
             }
+            web = null;
         }
         super.onDestroy();
     }
@@ -944,8 +1209,8 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
-        // 外部直播源播放页（file:///android_asset/player.html）需要跨域拉 m3u8
-        s.setAllowFileAccess(true);
+        // 外部直播源播放页（file:///android_asset/player.html）需要跨域拉 m3u8；
+        // android_asset 不受下面 setAllowFileAccess(false) 限制
         s.setAllowFileAccessFromFileURLs(true);
         s.setAllowUniversalAccessFromFileURLs(true);
         s.setJavaScriptCanOpenWindowsAutomatically(false);
@@ -961,7 +1226,22 @@ public class MainActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(false);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        // 网页图片全被画面盖住；近百张台标一起请求会把校时、鉴权接口堵在后面两秒多
+        s.setBlockNetworkImage(true);
+        // 上次启动顺利：启动页和脚本直接用缓存。上次没出画面：正常联网核对。
+        // 连着两次没出画面：可能网站换了版本、缓存里的旧网页引用的脚本已经下线，整个重新下载。
+        final WebSettings settings = s;
+        SharedPreferences sp = getSharedPreferences("ysp_tv_web", MODE_PRIVATE);
+        webFails = sp.getInt("fails", 1);
+        boolean recent = Math.abs(System.currentTimeMillis() - sp.getLong("fresh_at", 0L))
+                < 3 * 86_400_000L;
+        int mode = webFails >= 2 ? WebSettings.LOAD_NO_CACHE
+                : webFails == 0 && recent ? WebSettings.LOAD_CACHE_ELSE_NETWORK
+                : WebSettings.LOAD_DEFAULT;
+        freshStart = mode != WebSettings.LOAD_CACHE_ELSE_NETWORK;
+        staticPhase = mode != WebSettings.LOAD_DEFAULT;
+        sp.edit().putInt("fails", webFails + 1).apply();
+        s.setCacheMode(mode);
         s.setUserAgentString(desktopUa);
 
         web.setBackgroundColor(0xFF000000);
@@ -986,6 +1266,8 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView v, String url, Bitmap favicon) {
                 jsReady = false;
+                webWarm = false;
+                webPending = false;
                 onPlayerPage = url != null && url.contains("player.html");
                 if (!onPlayerPage) inject();
             }
@@ -994,10 +1276,31 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView v, String url) {
                 if (onPlayerPage) {
                     jsReady = true;
+                    if (nativePlayer.active()) return;
                     playExternal(pendingPlayUrl);
                 } else {
                     inject();
+                    webWarm = url != null && url.contains("www.yangshipin.cn/tv");
                 }
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
+                if (staticPhase && WebTrim.endsStaticPhase(req)) {
+                    staticPhase = false;
+                    settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+                }
+                return WebTrim.intercept(req);
+            }
+
+            /** 网页渲染进程被杀（电视内存紧张时常见）。不处理的话整个应用会跟着崩溃。 */
+            @Override
+            @android.annotation.TargetApi(26)
+            public boolean onRenderProcessGone(WebView v, android.webkit.RenderProcessGoneDetail d) {
+                Log.w(TAG, "web renderer gone, didCrash=" + d.didCrash());
+                if (stoppedPlayback) finish();      // 在后台被回收：下次打开再加载
+                else if (!isFinishing()) recreate();
+                return true;
             }
 
             @Override
@@ -1033,7 +1336,9 @@ public class MainActivity extends Activity {
 
     private void inject() {
         if (injectJs.isEmpty()) return;
-        web.evaluateJavascript(injectJs, null);
+        web.evaluateJavascript("window.__YSPTV_DEFN='" + WebQuality.get(this) + "';"
+                + "window.__YSPTV_DEFN0='" + WebQuality.first() + "';"
+                + "window.__YSPTV_PARK=" + nativePlayer.active() + ";" + injectJs, null);
         jsReady = true;
         // 注入后同步一次当前频道，避免硬跳转（如备用源）之后两边状态不一致
         web.evaluateJavascript("window.__YSPTV&&window.__YSPTV.setChannel(" + currentIndex
@@ -1074,7 +1379,8 @@ public class MainActivity extends Activity {
     }
 
     private void handleState(String json) {
-        if (json == null) return;
+        // 原生播放时网页已清空，晚到的状态不能算到当前频道头上
+        if (json == null || nativePlayer.active()) return;
         try {
             JSONObject o = new JSONObject(json);
 
@@ -1088,11 +1394,16 @@ public class MainActivity extends Activity {
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
             }
 
+            if ("fatal".equals(phase)) {
+                onExternalFatal(o.optString("url", ""));
+                return;
+            }
+
             String now = o.optString("now", "");
             if (now.length() > 0 && !now.equals(domProgram)) {
                 domProgram = now;
                 // 网页里读到的「正在播」优先于 EPG
-                panel.setProgram(currentIndex, now);
+                panel.refreshPrograms();
                 overlay.updateProgram(now);
             }
 
@@ -1106,18 +1417,141 @@ public class MainActivity extends Activity {
             }
 
             if (!playing || switching) return;
+            lastPlayAt = SystemClock.uptimeMillis();
             if (SystemClock.uptimeMillis() < ignorePlayingUntil) return;
-            if (!waiting) return;
+            if (!waiting || webPending) return;
 
-            // 画面出来了 —— 立刻撤掉黑幕
-            waiting = false;
-            stuck = false;
-            attempt = 0;
-            cancelWatchdog();
-            overlay.hide();
+            onPictureReady();
         } catch (Throwable t) {
             // 网页状态解析失败不影响播放
         }
+    }
+
+    /** 画面出来了 —— 立刻撤掉黑幕。 */
+    private void onPictureReady() {
+        if (!waiting) return;
+        Log.i(TAG, "picture after " + (SystemClock.uptimeMillis() - switchedAt) + "ms via "
+                + (nativePlayer.active() ? "native " + pendingPlayUrl : "web")
+                + " ch=" + channels.get(currentIndex).name);
+        waiting = false;
+        stuck = false;
+        attempt = 0;
+        lostPicture = false;
+        lastPlayAt = SystemClock.uptimeMillis();
+        cancelWatchdog();
+        overlay.hide();
+        if (epgPending) {
+            ui.removeCallbacks(firstEpg);
+            ui.postDelayed(firstEpg, 2500);
+        }
+        hurryIptv(6000);
+        SharedPreferences.Editor e = getSharedPreferences("ysp_tv_web", MODE_PRIVATE).edit();
+        if (nativePlayer.active() || onPlayerPage) {
+            if (webFails >= 0) e.putInt("fails", webFails);     // 首台没用到央视频网页，不算它的成败
+        } else {
+            webFails = -1;
+            e.putInt("fails", 0);
+            if (freshStart) e.putLong("fresh_at", System.currentTimeMillis());
+            freshStart = false;
+        }
+        e.apply();
+    }
+
+    /** 换台时刻，用来统计出画面耗时。 */
+    private long switchedAt = 0L;
+    /** 央视频网页已加载好，可以站内换台。 */
+    private boolean webWarm = false;
+    /** 当前频道还没试过的原生线路。 */
+    private List<String> lineQueue = new ArrayList<>();
+    private static final long LINE_TIMEOUT_MS = 3500;
+    /** 网页已经放不了这个台，清晰度不够的线路也接受。 */
+    private boolean lowLinesOk = false;
+
+    private final Runnable lineTimeout = new Runnable() {
+        @Override public void run() { lineFailed("timeout"); }
+    };
+
+    private final Runnable warmWeb = new Runnable() {
+        @Override public void run() {
+            if (webWarm || !nativePlayer.active() || isFinishing()) return;
+            wakeWeb();
+            web.loadUrl(Channel.all().get(0).primaryUrl());   // 注入时会带上「待命」标记，不会出声
+        }
+    };
+
+    /** 内置频道：有原生线路就先走原生。返回 false 表示没有可用线路。 */
+    private boolean playNextLine() {
+        ui.removeCallbacks(lineTimeout);
+        if (lineQueue.isEmpty()) return false;
+        pendingPlayUrl = lineQueue.remove(0);
+        parkWeb();
+        nativePlayer.play(pendingPlayUrl, true);
+        Channel ch = channels.get(currentIndex);
+        ui.postDelayed(lineTimeout, ch.lineOnly() ? 12_000L
+                : Lines.proven(this, ch, pendingPlayUrl) ? LINE_TIMEOUT_MS : 3000L);
+        return true;
+    }
+
+    /** 线路不到 1080P，而网页有：记下来，改走网页。 */
+    private void lineTooLow(String url, int height) {
+        Channel ch = channels.get(currentIndex);
+        if (height >= Lines.MIN_HEIGHT || lowLinesOk || !url.equals(pendingPlayUrl)
+                || ch.isExternal() || ch.lineOnly() || !nativePlayer.active()) return;
+        ui.removeCallbacks(lineTimeout);
+        Log.i(TAG, "line only " + height + "p: " + url);
+        Lines.markLow(this, ch, url);    // 线路本身是通的，不能记成坏线路，网页放不了时还要靠它
+        leaveLine(ch);
+    }
+
+    private void lineFailed(String why) {
+        ui.removeCallbacks(lineTimeout);
+        Channel ch = channels.get(currentIndex);
+        if (ch.isExternal() || !nativePlayer.active()) return;
+        Log.i(TAG, "line " + why + ": " + pendingPlayUrl);
+        // 内置服务刚启动时还在抓频道，头一次取线路本来就慢，这时的失败不算数
+        boolean settlingIn = SystemClock.uptimeMillis() - localReadyAt < LINE_SETTLE_MS;
+        if (!waiting || settlingIn || !online()) Lines.restBriefly(pendingPlayUrl);
+        else Lines.markBad(this, ch, pendingPlayUrl);
+        leaveLine(ch);
+    }
+
+    /** 已经在播的重新盖上黑幕，当作一次换台。 */
+    private void coverForSwitch(Channel ch) {
+        if (waiting) return;
+        waiting = true;
+        switchedAt = SystemClock.uptimeMillis();
+        overlay.show(ch, epg == null ? "" : epg.nowPlaying(ch.pid));
+    }
+
+    /** 放弃当前线路，换下一条；没有了就走网页。 */
+    private void leaveLine(Channel ch) {
+        coverForSwitch(ch);
+        overlay.setStatus("正在换一条线路…");
+        attempt = 0;
+        startWatchdog(ch);
+        if (!playNextLine()) navigateWeb(ch);
+    }
+
+    /** 原生播放期间让网页停播待命：不占 CPU 和解码器，但页面留着，换回网页频道时不用重新加载。 */
+    private void parkWeb() {
+        ui.removeCallbacks(warmWeb);
+        web.evaluateJavascript("(function(){window.__YSPTV_PARK=true;"
+                + "if(window.__YSPTV&&window.__YSPTV.park)window.__YSPTV.park();"
+                + "if(window.YSPPLAY)window.YSPPLAY.stop();})()", null);
+    }
+
+    private void wakeWeb() {
+        ui.removeCallbacks(warmWeb);
+        web.onResume();
+        web.resumeTimers();
+    }
+
+    /** 播放页重试多次后仍失败：起播阶段直接报失败，播着播着断流则重新起播一次。 */
+    private void onExternalFatal(String url) {
+        Channel ch = channels.get(currentIndex);
+        if (!ch.isExternal() || !url.equals(pendingPlayUrl) || stuck) return;
+        if (waiting) fail("这个频道暂时播不了，按 OK 换台");
+        else switchTo(currentIndex);
     }
 
     // ============================================================
@@ -1132,7 +1566,12 @@ public class MainActivity extends Activity {
         attempt = 0;
         stuck = false;
         waiting = true;
+        lostPicture = false;
+        lowLinesOk = false;
         domProgram = "";
+        webOnlyUrl = "";
+        switchedAt = SystemClock.uptimeMillis();
+        lineQueue = ch.isExternal() ? new ArrayList<String>() : Lines.of(this, ch, localReady, false);
         ignorePlayingUntil = SystemClock.uptimeMillis() + PLAYING_GUARD_MS;
 
         String prog = epg == null ? "" : epg.nowPlaying(ch.pid);
@@ -1145,6 +1584,48 @@ public class MainActivity extends Activity {
         startWatchdog(ch);
         navigate(ch);
     }
+
+    /** 网页上次报告画面在动的时刻。 */
+    private long lastPlayAt = 0L;
+    /** 画面是断掉的（不是这个台本来就放不了），网络好了要自己接着播。 */
+    private boolean lostPicture = false;
+    private long lastRescueAt = 0L;
+    private static final long FREEZE_MS = 25_000L;
+    private static final long RESCUE_GAP_MS = 30_000L;
+
+    private boolean online() {
+        try {
+            android.net.NetworkInfo n = ((android.net.ConnectivityManager)
+                    getSystemService(CONNECTIVITY_SERVICE)).getActiveNetworkInfo();
+            return n != null && n.isConnected();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /** 断网时网页会把播放器整个拆掉，网络恢复也不重建；这里兜底，重新打开当前台。 */
+    private final Runnable rescue = new Runnable() {
+        @Override public void run() {
+            ui.removeCallbacks(this);
+            if (stoppedPlayback || isFinishing() || web == null) return;
+            ui.postDelayed(this, 5000);
+            long now = SystemClock.uptimeMillis();
+            boolean up = online();
+            if (!up && (waiting || stuck)) lostPicture = true;
+            boolean frozen = !waiting && !stuck && !nativePlayer.active()
+                    && !channels.get(currentIndex).isExternal()
+                    && lastPlayAt > 0 && now - lastPlayAt > FREEZE_MS;
+            if (frozen) lostPicture = true;
+            if (!up || !(frozen || stuck && lostPicture) || panel.isOpen()
+                    || now - lastRescueAt < RESCUE_GAP_MS) return;
+            lastRescueAt = now;
+            Log.i(TAG, "picture lost, reopen " + channels.get(currentIndex).name);
+            jsReady = false;             // 页面状态不可信，整页重开
+            webWarm = false;
+            switchTo(currentIndex);
+            lostPicture = true;
+        }
+    };
 
     private void zap(int delta) {
         int n = channels.size();
@@ -1182,7 +1663,7 @@ public class MainActivity extends Activity {
                         grantedExtra = false;
                         lastReadyState = -1;
                         lastHasSrc = false;
-                        overlay.setStatus("20 秒没出画面，已切换央视网备用源…");
+                        overlay.setStatus("一直没出画面，已切换央视网备用源…");
                         ignorePlayingUntil = SystemClock.uptimeMillis() + PLAYING_GUARD_MS;
                         web.loadUrl(fb);
                         ui.postDelayed(this, SWITCH_TIMEOUT_MS);
@@ -1193,22 +1674,25 @@ public class MainActivity extends Activity {
                         grantedExtra = false;
                         lastReadyState = -1;
                         lastHasSrc = false;
-                        overlay.setStatus("20 秒没出画面，正在重试…");
+                        overlay.setStatus("一直没出画面，正在重试…");
+                        lowLinesOk = true;       // 网页放不了，画质差点也比没有强
+                        lineQueue = Lines.of(MainActivity.this, ch, localReady, true);
                         ignorePlayingUntil = SystemClock.uptimeMillis() + PLAYING_GUARD_MS;
                         navigate(ch);
                         ui.postDelayed(this, SWITCH_TIMEOUT_MS);
                     } else {
-                        fail("这个频道暂时出不来画面，按 OK 重试");
+                        fail("这个频道暂时出不来画面，按 OK 打开列表重选");
                     }
                 } else {
                     fail(ch.fallbackUrl() != null
-                            ? "主源和备用源都没出画面，按 OK 重试"
-                            : "这个频道暂时出不来画面，按 OK 重试");
+                            ? "主源和备用源都没出画面，按 OK 打开列表重选"
+                            : "这个频道暂时出不来画面，按 OK 打开列表重选");
                 }
             }
         };
         fbAttempted = false;
-        ui.postDelayed(watchdog, SWITCH_TIMEOUT_MS);
+        // 网页还没加载完时，老电视光启动就要二十来秒，太早切到更重的备用页只会更慢
+        ui.postDelayed(watchdog, webWarm ? SWITCH_TIMEOUT_MS : COLD_TIMEOUT_MS);
     }
 
     /** 当前这次换台是否已经重试过（卫视没有央视网备用源时用）。 */
@@ -1232,11 +1716,53 @@ public class MainActivity extends Activity {
             navigateExternal(ch);
             return;
         }
+        if (playNextLine()) return;
+        navigateWeb(ch);
+    }
+
+    /** 内置服务就绪的时刻；刚就绪时还在抓频道，线路可能要过一会儿才通。 */
+    private long localReadyAt = 0L;
+    private static final long LINE_SETTLE_MS = 90_000L;
+
+    private final Runnable retryLine = new Runnable() {
+        @Override public void run() {
+            if (!waiting || stoppedPlayback || nativePlayer.active() || isFinishing()) return;
+            Channel ch = channels.get(currentIndex);
+            if (!ch.lineOnly()) return;
+            lineQueue = Lines.of(MainActivity.this, ch, localReady, false);
+            navigate(ch);
+        }
+    };
+
+    private void navigateWeb(final Channel ch) {
+        ui.removeCallbacks(lineTimeout);
+        nativePlayer.stop();
+        if (ch.lineOnly()) {
+            parkWeb();
+            if (BuiltinService.enabled(this) && !localReady) {
+                hurryIptv(0);
+                cancelWatchdog();        // onLocalReady 会重新起播
+                overlay.setStatus("内置直播源服务启动中，就绪后自动播放…");
+            } else if (localReady
+                    && SystemClock.uptimeMillis() - localReadyAt < LINE_SETTLE_MS) {
+                cancelWatchdog();        // 重试有自己的超时和截止时间
+                overlay.setStatus("内置直播源服务正在准备线路，稍后自动播放…");
+                ui.removeCallbacks(retryLine);
+                ui.postDelayed(retryLine, 3000);
+            } else {
+                fail(localReady ? "这个频道的线路暂时不通，按 OK 选其它频道"
+                        : "这个频道要先在设置里打开「内置直播源服务」");
+            }
+            return;
+        }
+        wakeWeb();
         final String url = ch.primaryUrl();
+        webPending = true;
         if (!jsReady) {
             web.loadUrl(url);
             return;
         }
+        final int token = ++webToken;
         StringBuilder labels = new StringBuilder("[");
         String[] ls = ch.pageLabels();
         for (int i = 0; i < ls.length; i++) {
@@ -1249,6 +1775,7 @@ public class MainActivity extends Activity {
                 + JSONObject.quote(url) + "," + labels + "):'NOJS';}catch(e){return 'ERR';}})()";
         try {
             web.evaluateJavascript(expr, value -> {
+                if (token == webToken) webPending = false;
                 if (value == null) return;
                 String v = value.replace("\"", "");
                 if (v.contains("NOJS") || v.contains("ERR")) {
@@ -1260,9 +1787,24 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 外部直播源频道：走内置 hls.js 播放页（assets/player.html）。 */
+    /** 外部直播源频道：优先原生硬解，格式不支持时退回内置 hls.js 播放页（assets/player.html）。 */
     private void navigateExternal(final Channel ch) {
         pendingPlayUrl = ch.extUrl;
+        webPending = false;
+        if (IptvSource.isLocal(this) && !localReady && needsLocalNode(ch)) {
+            // 播放地址由本机服务提供，它还没起来；onLocalReady 会重新起播
+            hurryIptv(0);
+            cancelWatchdog();
+            overlay.setStatus("内置直播源服务启动中，就绪后自动播放…");
+            return;
+        }
+        if (!pendingPlayUrl.equals(webOnlyUrl)) {
+            ui.removeCallbacks(lineTimeout);
+            parkWeb();
+            nativePlayer.play(pendingPlayUrl);
+            return;
+        }
+        wakeWeb();
         String cur = null;
         try { cur = web.getUrl(); } catch (Throwable ignored) {}
         if (jsReady && cur != null && cur.contains("player.html")) {
@@ -1302,6 +1844,7 @@ public class MainActivity extends Activity {
         });
         panel.setCallback(new ChannelPanel.Callback() {
             @Override public void onConfirm(int index) {
+                cancelDigit();
                 switchTo(index);
             }
 
@@ -1444,6 +1987,26 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        // —— 操作行：央视频网页频道的清晰度 ——
+        final TextView rowDefn = new TextView(this);
+        rowDefn.setText("央视频网页频道清晰度：" + WebQuality.label(this));
+        rowDefn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        rowDefn.setTextColor(0xFF7CD4FF);
+        rowDefn.setPadding(0, 0, 0, (int) (16 * d));
+        makeFocusableRow(rowDefn);
+        rowDefn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                WebQuality.next(MainActivity.this);
+                rowDefn.setText("央视频网页频道清晰度：" + WebQuality.label(MainActivity.this)
+                        + "（换台后生效）");
+                web.evaluateJavascript("window.__YSPTV_DEFN='"
+                        + WebQuality.get(MainActivity.this) + "'", null);
+            }
+        });
+        box.addView(rowDefn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
         // —— 操作行 3：打开管理后台（本机浏览内置服务的 /admin）——
         TextView rowAdmin = new TextView(this);
         rowAdmin.setText("打开内置服务管理后台");
@@ -1523,8 +2086,8 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView hint = new TextView(this);
-        hint.setText("内置服务在本机跑 Node.js 聚合直播源：开启后要先解压约 43MB 代码，"
-                + "再抓全量源（合计 3~4 分钟），期间「直播源」页签是空的，属正常。\n\n"
+        hint.setText("内置服务在本机跑 Node.js 聚合直播源：首次开启要先解压约 43MB 代码，"
+                + "随后频道会分批出现在「内置源」页签；以后启动会先显示上次的列表。\n\n"
                 + "若本机不支持，可在 NAS 等局域网设备上跑同一服务，"
                 + "然后在这里把地址改成它即可。");
         hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -1565,15 +2128,21 @@ public class MainActivity extends Activity {
                 dialog.dismiss();
                 if (!now) {
                     showBootProgress = true;
-                    showProgress(5, "正在启动服务进程…");
+                    nodeCrashes = 0;
+                    showProgress(5, "正在解压并启动服务…");
                     Toast.makeText(MainActivity.this,
-                            "已开启：正在后台解压并启动内置服务（3~4 分钟），"
-                                    + "完成后「直播源」页签自动加载，期间不影响正常看内置 48 台",
+                            "已开启：正在后台解压并启动内置服务，"
+                                    + "频道会分批出现在「内置源」页签，期间不影响正常看内置 48 台",
                             Toast.LENGTH_LONG).show();
                     bootIptvService();
                 } else {
                     // 独立进程：直接停掉服务即关即生效，不用重启应用
-                    stopService(new Intent(MainActivity.this, IptvNodeService.class));
+                    stopNode();
+                    hideProgress();
+                    iptv.forgetDelivered();
+                    boolean watching = channels.get(currentIndex).isExternal();
+                    if (watching) switchTo(0);
+                    applyExternal(new ArrayList<Channel>());
                     Toast.makeText(MainActivity.this,
                             "已关闭内置直播源服务", Toast.LENGTH_SHORT).show();
                 }
@@ -1704,7 +2273,7 @@ public class MainActivity extends Activity {
     /** 手动指定 iptv 服务器地址（局域网 NAS / 其它设备）。 */
     private void showServerEditor() {
         final EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         input.setSingleLine(true);
         input.setHint(IptvSource.LOCAL_SERVER + "（内置）");
         input.setText(IptvSource.server(this));
@@ -1722,7 +2291,12 @@ public class MainActivity extends Activity {
                         IptvSource.setServer(MainActivity.this, input.getText().toString());
                         Toast.makeText(MainActivity.this, "正在拉取直播源…",
                                 Toast.LENGTH_SHORT).show();
-                        iptv.refresh(iptvListener);
+                        if (IptvSource.isLocal(MainActivity.this)) {
+                            bootIptvService();
+                        } else {
+                            settling = false;
+                            iptv.refresh(iptvListener);
+                        }
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -1748,8 +2322,10 @@ public class MainActivity extends Activity {
                 new java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA);
         ui.post(new Runnable() {
             @Override public void run() {
-                if (clockView != null)
-                    clockView.setText(fmt.format(new java.util.Date()));
+                String now = fmt.format(new java.util.Date());
+                // 文字没变就别动它，否则每秒都要整屏重画一次
+                if (clockView != null && !now.contentEquals(clockView.getText()))
+                    clockView.setText(now);
                 ui.postDelayed(this, 1000);
             }
         });
@@ -1799,6 +2375,14 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void hideProgress() {
+        showBootProgress = false;
+        if (progressDialog != null) {
+            progressDialog.dismiss();
+            progressDialog = null;
+        }
+    }
+
     /** 回看：弹出当天节目单，选已播/正在播节目即回看（央视频 48 台）。 */
     private void showReplay() {
         Channel ch = channels.get(currentIndex);
@@ -1837,27 +2421,46 @@ public class MainActivity extends Activity {
                             switchTo(currentIndex);
                             return;
                         }
-                        String expr = "window.__YSPTV?window.__YSPTV.replay("
-                                + org.json.JSONObject.quote(pr.name) + ","
-                                + org.json.JSONObject.quote(pr.startText) + "):'NOJS'";
-                        web.evaluateJavascript(expr, new android.webkit.ValueCallback<String>() {
-                            @Override public void onReceiveValue(String v) {
-                                if (v != null && v.contains("CLICK")) {
-                                    Toast.makeText(MainActivity.this,
-                                            "正在回看：" + pr.name, Toast.LENGTH_SHORT).show();
-                                } else {
-                                    Toast.makeText(MainActivity.this,
-                                            "该节目在页面节目单里没找到回放入口，可能不支持回看",
-                                            Toast.LENGTH_LONG).show();
-                                }
-                            }
-                        });
+                        // 走原生线路时网页停在别的台上，点不到这个节目
+                        if (nativePlayer.active()) Toast.makeText(MainActivity.this,
+                                "这个频道正在走直播线路，不支持回看", Toast.LENGTH_LONG).show();
+                        else replayInPage(pr);
                     }
                 })
                 .setNegativeButton("取消", null)
                 .show();
         if (dlg.getListView() != null) dlg.getListView().setSelection(sel);
     }
+
+    /** 在网页节目单里点这个节目。点中不等于能回看：网页真的换了片源才算数。 */
+    private void replayInPage(final EpgManager.Program pr) {
+        String expr = "window.__YSPTV?window.__YSPTV.replay("
+                + JSONObject.quote(pr.name) + "," + JSONObject.quote(pr.startText) + "):'NOJS'";
+        web.evaluateJavascript(expr, new android.webkit.ValueCallback<String>() {
+            @Override public void onReceiveValue(String v) {
+                if (v == null || !v.contains("CLICK")) {
+                    Toast.makeText(MainActivity.this, NO_REPLAY, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                final int at = currentIndex;
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (at != currentIndex || waiting || stoppedPlayback || web == null) return;
+                        web.evaluateJavascript("!!(window.__YSPTV&&window.__YSPTV.replayed())",
+                                new android.webkit.ValueCallback<String>() {
+                            @Override public void onReceiveValue(String ok) {
+                                Toast.makeText(MainActivity.this, "true".equals(ok)
+                                        ? "正在回看：" + pr.name : NO_REPLAY,
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    }
+                }, 2500);
+            }
+        });
+    }
+
+    private static final String NO_REPLAY = "央视频网页版没有提供这个节目的回看";
 
     private void setupGestures() {
         final GestureDetector gd = new GestureDetector(this,
@@ -1880,6 +2483,7 @@ public class MainActivity extends Activity {
             /** 上下快速滑动 = 换台。上滑下一个台，下滑上一个台。 */
             @Override public boolean onFling(MotionEvent e1, MotionEvent e2,
                                              float vx, float vy) {
+                if (e1 == null) return false;   // 新系统上可能为空
                 float dx = e2.getX() - e1.getX();
                 float dy = e2.getY() - e1.getY();
                 float min = getResources().getDisplayMetrics().heightPixels * 0.12f;
@@ -1894,13 +2498,14 @@ public class MainActivity extends Activity {
 
         touchLayer.setOnTouchListener(new View.OnTouchListener() {
             private float startY, startVal;
-            private boolean adjusting;
+            private boolean adjusting, leftSide;
             @Override public boolean onTouch(View v, MotionEvent ev) {
                 int w = v.getWidth(), h = v.getHeight();
                 switch (ev.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         startY = ev.getY(); adjusting = false;
-                        if (ev.getX() < w / 2f) {
+                        leftSide = ev.getX() < w / 2f;
+                        if (leftSide) {
                             float b = getWindow().getAttributes().screenBrightness;
                             startVal = b < 0 ? 0.5f : b;
                         } else {
@@ -1912,11 +2517,21 @@ public class MainActivity extends Activity {
                         break;
                     case MotionEvent.ACTION_MOVE: {
                         float dy = startY - ev.getY();
-                        if (!adjusting && Math.abs(dy) > h * 0.06f
-                                && !panel.isOpen()) adjusting = true;
+                        // 快速一划是换台，按住慢慢拖才是调亮度 / 音量；不按时长区分的话
+                        // 拖动总是先触发，换台手势永远轮不到
+                        if (!adjusting && Math.abs(dy) > h * 0.06f && !panel.isOpen()
+                                && ev.getEventTime() - ev.getDownTime() > 300) {
+                            adjusting = true;
+                            startY = ev.getY();
+                            dy = 0;
+                            MotionEvent cancel = MotionEvent.obtain(ev);
+                            cancel.setAction(MotionEvent.ACTION_CANCEL);
+                            gd.onTouchEvent(cancel);
+                            cancel.recycle();
+                        }
                         if (adjusting) {
                             float frac = dy / (h * 0.7f);
-                            if (ev.getX() < w / 2f) {
+                            if (leftSide) {
                                 float b = Math.max(0.02f, Math.min(1f, startVal + frac));
                                 WindowManager.LayoutParams lp = getWindow().getAttributes();
                                 lp.screenBrightness = b;
@@ -1974,32 +2589,51 @@ public class MainActivity extends Activity {
     }
 
     private void pushDigit(int d) {
-        if (panel.isOpen()) panel.close();
         ui.removeCallbacks(digitCommit);
         digitBuf = digitBuf < 0 ? d : digitBuf * 10 + d;
-        if (digitBuf > 999) {
-            digitBuf = -1;
-            digitOsd.setVisibility(View.GONE);
+        if (digitBuf > 9999) {   // 直播源有上千个台
+            cancelDigit();
             return;
         }
+        // 列表开着就留着，光标先跟到这个台，停顿一下或按 OK 再换过去
+        if (panel.isOpen()) panel.locate(indexOfNo(digitBuf));
         digitOsd.setText(String.valueOf(digitBuf));
         digitOsd.setVisibility(View.VISIBLE);
         ui.postDelayed(digitCommit, DIGIT_COMMIT_MS);
     }
 
-    private void commitDigit() {
+    private void cancelDigit() {
         ui.removeCallbacks(digitCommit);
-        int no = digitBuf;
         digitBuf = -1;
         digitOsd.setVisibility(View.GONE);
-        if (no <= 0) return;
+    }
+
+    /** 台号对应的下标，没有则为 -1。 */
+    private int indexOfNo(int no) {
         for (int i = 0; i < channels.size(); i++) {
-            if (channels.get(i).no == no) {
-                switchTo(i);
-                return;
-            }
+            if (channels.get(i).no == no) return i;
+        }
+        return -1;
+    }
+
+    private void commitDigit() {
+        int no = digitBuf;
+        cancelDigit();
+        if (no <= 0) return;
+        int at = indexOfNo(no);
+        if (at >= 0) {
+            if (panel.isOpen()) panel.close();
+            switchTo(at);
+            return;
         }
         Toast.makeText(this, "没有 " + no + " 号频道", Toast.LENGTH_SHORT).show();
+    }
+
+    /** 台号加一的键。 */
+    private static boolean isZapUp(int code) {
+        return code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_CHANNEL_UP
+                || code == KeyEvent.KEYCODE_PAGE_UP || code == KeyEvent.KEYCODE_PLUS
+                || code == KeyEvent.KEYCODE_NUMPAD_ADD;
     }
 
     private static boolean isDigitKey(int code) {
@@ -2018,11 +2652,24 @@ public class MainActivity extends Activity {
         if (e.getAction() == KeyEvent.ACTION_DOWN) {
             switch (code) {
                 case KeyEvent.KEYCODE_DPAD_UP:
-                case KeyEvent.KEYCODE_DPAD_DOWN: {
+                case KeyEvent.KEYCODE_DPAD_DOWN:
+                case KeyEvent.KEYCODE_CHANNEL_UP:
+                case KeyEvent.KEYCODE_CHANNEL_DOWN:
+                case KeyEvent.KEYCODE_PAGE_UP:
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                case KeyEvent.KEYCODE_PLUS:
+                case KeyEvent.KEYCODE_MINUS:
+                case KeyEvent.KEYCODE_NUMPAD_ADD:
+                case KeyEvent.KEYCODE_NUMPAD_SUBTRACT: {
                     long now = SystemClock.uptimeMillis();
                     if (e.getRepeatCount() > 0 && now - lastZapAt < ZAP_THROTTLE_MS) return true;
                     lastZapAt = now;
-                    int d = (code == KeyEvent.KEYCODE_DPAD_UP) ? -1 : 1;
+                    cancelDigit();
+                    // 和电视一样：▲、频道+ 是台号加一，▼、频道- 是减一。
+                    // 列表里台号从上往下排，▲▼ 只管光标往哪边走。
+                    int d = isZapUp(code) ? 1 : -1;
+                    if (panel.isOpen() && (code == KeyEvent.KEYCODE_DPAD_UP
+                            || code == KeyEvent.KEYCODE_DPAD_DOWN)) d = -d;
                     if (panel.isOpen()) {
                         panel.move(d);                 // 列表打开时：选台
                     } else if (stuck) {
@@ -2044,7 +2691,9 @@ public class MainActivity extends Activity {
                         return true;
                     }
                     if (e.getRepeatCount() > 1) return true;
-                    if (panel.isOpen()) {
+                    if (digitBuf > 0) {
+                        commitDigit();                 // 输完台号按 OK：不等了，马上跳
+                    } else if (panel.isOpen()) {
                         panel.confirm();
                     } else if (stuck) {
                         panel.open(currentIndex);      // 失败后按 OK 打开列表换台
@@ -2078,13 +2727,19 @@ public class MainActivity extends Activity {
                 }
 
                 case KeyEvent.KEYCODE_BACK: {
+                    if (e.getRepeatCount() > 0) return true;   // 长按不算「连按两次」
+                    if (digitBuf >= 0) {
+                        cancelDigit();
+                        return true;
+                    }
                     if (panel.isOpen()) {
                         panel.close();
                         return true;
                     }
                     long now = SystemClock.uptimeMillis();
                     if (now - lastBackAt < BACK_EXIT_MS) {
-                        finish();
+                        // 退到后台而不销毁：老电视从零加载网页要二十来秒，留着就能几秒打开
+                        if (!moveTaskToBack(true)) finish();
                     } else {
                         lastBackAt = now;
                         Toast.makeText(this, "再按一次退出", Toast.LENGTH_SHORT).show();
@@ -2117,6 +2772,14 @@ public class MainActivity extends Activity {
             switch (code) {
                 case KeyEvent.KEYCODE_DPAD_UP:
                 case KeyEvent.KEYCODE_DPAD_DOWN:
+                case KeyEvent.KEYCODE_CHANNEL_UP:
+                case KeyEvent.KEYCODE_CHANNEL_DOWN:
+                case KeyEvent.KEYCODE_PAGE_UP:
+                case KeyEvent.KEYCODE_PAGE_DOWN:
+                case KeyEvent.KEYCODE_PLUS:
+                case KeyEvent.KEYCODE_MINUS:
+                case KeyEvent.KEYCODE_NUMPAD_ADD:
+                case KeyEvent.KEYCODE_NUMPAD_SUBTRACT:
                 case KeyEvent.KEYCODE_DPAD_CENTER:
                 case KeyEvent.KEYCODE_ENTER:
                 case KeyEvent.KEYCODE_NUMPAD_ENTER:

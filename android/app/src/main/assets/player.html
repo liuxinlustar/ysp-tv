@@ -46,13 +46,14 @@
     function audioCodecOk(codec) {
         var c = String(codec || '').toLowerCase();
         if (!c) return true; // 清单没标，不预判，交给看门狗
+        // MP2 也写作 mp4a.6b，必须先于 mp4a 前缀判断
+        if (c.indexOf('mp4a.6b') === 0 || c === 'mp2') return false;
         if (c.indexOf('mp4a') === 0) return true;
         if (c === 'mp3' || c.indexOf('.mp3') >= 0) return true;
         if (c.indexOf('ac-3') === 0 || c === 'ac3')
             return mseOk('audio/mp4; codecs="ac-3"');
         if (c.indexOf('ec-3') === 0 || c === 'eac3')
             return mseOk('audio/mp4; codecs="ec-3"');
-        if (c.indexOf('mp4a.6b') === 0 || c === 'mp2') return false; // MP2
         return mseOk('audio/mp4; codecs="' + c + '"');
     }
     function isHevc(level) {
@@ -161,6 +162,7 @@
     function play(url) {
         if (!url) return;
         S.url = url;
+        S.retry = 0; // 上一个台用掉的重试次数不能算到这个台头上
         cleanup();
         unmute(); // 旧版 video 带 muted 且无人解除，是无声的直接原因之一
         report({ phase: 'start' });
@@ -174,11 +176,13 @@
 
         hls = new Hls({
             maxBufferLength: 30,
+            startFragPrefetch: true, // 清单一到就预取首个分片，起播更快
             manifestLoadingTimeOut: 12000,
             manifestLoadingMaxRetry: 3,
             fragLoadingTimeOut: 20000,
             fragLoadingMaxRetry: 6
         });
+        var self = hls;
         hls.on(Hls.Events.MANIFEST_PARSED, function () {
             pinCompatibleLevel('pin_compatible_level');
             pickCompatibleAudioTrack();
@@ -191,15 +195,23 @@
             hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, pickCompatibleAudioTrack);
         }
         hls.on(Hls.Events.ERROR, function (evt, data) {
-            if (!data || !data.fatal) return;
+            if (!data || !data.fatal || hls !== self) return;
             if (data.type === Hls.ErrorTypes.NETWORK_ERROR && S.retry < 4) {
                 S.retry++;
-                setTimeout(function () { try { hls.startLoad(); } catch (e) {} }, 1200);
+                setTimeout(function () {
+                    if (hls !== self) return; // 已换台
+                    try {
+                        // 主清单没拿到时 startLoad 无事可做，要重新拉清单
+                        if (self.levels && self.levels.length) self.startLoad();
+                        else self.loadSource(url);
+                    } catch (e) {}
+                }, 1200);
             } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && S.retry < 4) {
                 S.retry++;
                 try { hls.recoverMediaError(); } catch (e) {}
             } else {
-                report({ phase: 'fatal', error: String(data.details || '') });
+                S.playing = false;
+                report({ phase: 'fatal', url: url, error: String(data.details || '') });
             }
         });
         hls.loadSource(url);

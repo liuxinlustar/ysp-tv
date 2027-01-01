@@ -1,14 +1,15 @@
 package com.ysp.tv;
 
 import android.content.Context;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.TextView;
 
 /**
@@ -21,7 +22,7 @@ public final class SwitchOverlay extends FrameLayout {
     private final TextView tvName;
     private final TextView tvProgram;
     private final TextView tvStatus;
-    private final ProgressBar bar;
+    private final StepBar bar;
     private boolean showing;
 
     public SwitchOverlay(Context ctx) {
@@ -65,8 +66,7 @@ public final class SwitchOverlay extends FrameLayout {
         box.addView(tvProgram, plp);
 
         // 进度条
-        bar = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
-        bar.setIndeterminate(true);
+        bar = new StepBar(ctx);
         int w = (int) (360 * k);
         int h = (int) (8 * k);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(w, h);
@@ -149,6 +149,46 @@ public final class SwitchOverlay extends FrameLayout {
         if (showing && program != null && !program.isEmpty()) {
             tvProgram.setText("正在播：" + program);
             tvProgram.setVisibility(VISIBLE);
+        }
+    }
+
+    /**
+     * 每秒只走两三格的加载条。系统自带的滚动进度条每秒重画 60 次，每次都要连下面的网页一起合成整屏，
+     * 老电视上能吃掉一个多核，正好和网页起播抢 CPU。
+     */
+    private static final class StepBar extends View {
+        private static final int STEPS = 6;
+        private static final long STEP_MS = 400L;
+        private final Paint paint = new Paint();
+        private int step;
+        private final Runnable next = new Runnable() {
+            @Override public void run() {
+                step = (step + 1) % STEPS;
+                invalidate();
+                postDelayed(this, STEP_MS);
+            }
+        };
+
+        StepBar(Context ctx) { super(ctx); }
+
+        /** 只有真正看得见时才走，黑幕收起后不再占用任何资源。 */
+        @Override public void onVisibilityAggregated(boolean visible) {
+            super.onVisibilityAggregated(visible);
+            removeCallbacks(next);
+            if (visible) postDelayed(next, STEP_MS);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            removeCallbacks(next);
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            float w = getWidth(), h = getHeight(), seg = w / STEPS;
+            paint.setColor(0xFF242A33);
+            c.drawRect(0, 0, w, h, paint);
+            paint.setColor(0xFF4DB6AC);
+            c.drawRect(step * seg, 0, (step + 1) * seg, h, paint);
         }
     }
 }

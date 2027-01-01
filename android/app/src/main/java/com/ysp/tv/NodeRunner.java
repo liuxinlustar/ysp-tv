@@ -71,6 +71,7 @@ public final class NodeRunner {
                 String err = null;
                 try {
                     extractIfNeeded(app);
+                    installBootstrap(app);
                     launchNode(app);
                 } catch (Throwable t) {
                     Log.e(TAG, "node start failed", t);
@@ -102,6 +103,7 @@ public final class NodeRunner {
         try {
             bootLog(app, "extractIfNeeded begin");
             extractIfNeeded(app);
+            installBootstrap(app);
             bootLog(app, "extractIfNeeded done, launchNode");
             launchNode(app);
             bootLog(app, "launchNode returned");
@@ -145,6 +147,33 @@ public final class NodeRunner {
         }
         writeMarker(marker, "app" + vc + "-node");
         Log.i(TAG, "iptv extracted to " + dst);
+    }
+
+    /**
+     * 启动脚本随 APK 走，每次启动覆盖写入代码目录。上游源码包里没有它，
+     * 只靠 iptv.zip 自带的话，服务代码一更新 Node 就找不到入口文件。
+     */
+    private static void installBootstrap(Context ctx) throws IOException {
+        InputStream in = ctx.getAssets().open("iptv-bootstrap.mjs");
+        try {
+            FileOutputStream o = new FileOutputStream(new File(codeDir(ctx), "bootstrap.mjs"));
+            try {
+                byte[] buf = new byte[8192];
+                int k;
+                while ((k = in.read(buf)) > 0) o.write(buf, 0, k);
+            } finally {
+                o.close();
+            }
+        } finally {
+            in.close();
+        }
+    }
+
+    /** 依赖包里的类型声明 / sourcemap / 文档运行时用不到，占文件数三分之一，跳过以加快解压。 */
+    private static boolean unusedAtRuntime(String name) {
+        return name.contains("node_modules/")
+                && (name.endsWith(".map") || name.endsWith(".ts") || name.endsWith(".mts")
+                    || name.endsWith(".cts") || name.endsWith(".md"));
     }
 
     /** 服务端代码更新（Updater 下载新版本）后调用：不重解压内置 zip，只打标记。 */
@@ -207,6 +236,7 @@ public final class NodeRunner {
                     out.mkdirs();
                     continue;
                 }
+                if (unusedAtRuntime(e.getName())) continue;
                 File parent = out.getParentFile();
                 if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
                     throw new IOException("mkdirs failed: " + parent);
@@ -273,6 +303,12 @@ public final class NodeRunner {
                                 new File(app.getFilesDir(), "node.log").getAbsolutePath(), true);
                     } catch (Throwable ignored) {}
                     bootLog(app, "calling startNodeWithArguments");
+                    // 启动后要抓一两分钟频道，别跟正在起播的画面抢 CPU；Node 自己开的线程会继承这个优先级
+                    try {
+                        android.os.Process.setThreadPriority(
+                                android.os.Process.THREAD_PRIORITY_BACKGROUND
+                                        + android.os.Process.THREAD_PRIORITY_MORE_FAVORABLE);
+                    } catch (Throwable ignored) {}
                     int rc = mod.startNodeWithArguments(args, modulesPath, true);
                     bootLog(app, "node exited rc=" + rc);
                     Log.w(TAG, "node exited with " + rc);

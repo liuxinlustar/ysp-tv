@@ -90,9 +90,9 @@ public final class AppUpdater {
     private static boolean isTv(Context ctx) {
         android.content.pm.PackageManager pm = ctx.getPackageManager();
         return pm.hasSystemFeature("android.software.leanback")
-                || ctx.getResources().getConfiguration().uiMode
-                == (ctx.getResources().getConfiguration().uiMode
-                        & android.content.res.Configuration.UI_MODE_TYPE_TELEVISION);
+                || (ctx.getResources().getConfiguration().uiMode
+                        & android.content.res.Configuration.UI_MODE_TYPE_MASK)
+                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
     }
 
     private static android.content.SharedPreferences prefs(Context ctx) {
@@ -127,7 +127,9 @@ public final class AppUpdater {
                     latest = jsonField(json, "tag_name");
                     body = jsonField(json, "body");
                     apkName = pickApk(json, isTv(act.getApplicationContext()));
-                    if (latest != null) latest = latest.replaceFirst("^v", "");
+                    // 限流等错误响应里没有 tag_name，不能当成「已是最新」
+                    if (latest.isEmpty()) throw new Exception("no tag_name");
+                    latest = latest.replaceFirst("^v", "");
                 } catch (Throwable t) {
                     Log.w(TAG, "release api failed", t);
                     err = "网络不通（直连 GitHub 可能较慢）";
@@ -145,8 +147,8 @@ public final class AppUpdater {
                         // 语义版本（2.0.0→2000000）比，否则已是最新版也会反复提示。
                         int cur = versionCodeOf(versionNameOf(act.getApplicationContext()));
                         if (cur >= versionCodeOf(fLatest)
-                                || fLatest.equals(prefs(act.getApplicationContext())
-                                        .getString(KEY_SKIP_APP, ""))) {
+                                || (silent && fLatest.equals(prefs(act.getApplicationContext())
+                                        .getString(KEY_SKIP_APP, "")))) {
                             if (!silent) l.onDone(true, "已是最新版本 " + versionNameOf(act));
                             return;
                         }

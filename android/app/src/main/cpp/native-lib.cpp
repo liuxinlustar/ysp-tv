@@ -96,6 +96,11 @@ static void append_log_file(const char* buf, ssize_t len) {
     if (!path || len <= 0) return;
     pthread_mutex_lock(&log_mutex);
     FILE* f = fopen(path, "a");
+    // 服务常驻数周也不能把存储写满：超过 2MB 从头再来
+    if (f && fseek(f, 0, SEEK_END) == 0 && ftell(f) > 2 * 1024 * 1024) {
+        fclose(f);
+        f = fopen(path, "w");
+    }
     if (f) { fwrite(buf, 1, len, f); fputc('\n', f); fclose(f); }
     pthread_mutex_unlock(&log_mutex);
 }
