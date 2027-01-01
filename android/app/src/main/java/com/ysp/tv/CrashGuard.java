@@ -3,10 +3,7 @@ package com.ysp.tv;
 import android.content.Context;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.text.SimpleDateFormat;
@@ -119,14 +116,7 @@ public final class CrashGuard {
     public static String lastCrash(Context ctx) {
         try {
             File f = new File(logDir(ctx.getApplicationContext()), CRASH_FILE);
-            if (!f.exists()) return "";
-            FileInputStream in = new FileInputStream(f);
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] b = new byte[4096];
-            int n;
-            while ((n = in.read(b)) > 0) bo.write(b, 0, n);
-            in.close();
-            return new String(bo.toByteArray(), "UTF-8");
+            return f.exists() ? Io.text(f) : "";
         } catch (Throwable t) {
             return "";
         }
@@ -285,12 +275,6 @@ public final class CrashGuard {
     }
 
     private static void writeText(Context app, String name, String text) throws Exception {
-        FileOutputStream o = new FileOutputStream(new File(logDir(app), name));
-        try {
-            o.write(text.getBytes("UTF-8"));
-            o.flush();
-        } finally {
-            o.close();
-        }
+        Io.write(new File(logDir(app), name), text);
     }
 }

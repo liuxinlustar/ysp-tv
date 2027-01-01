@@ -125,9 +125,7 @@ public class IptvNodeService extends Service {
 
     private static void writeResult(Context app, String text, String name) {
         try {
-            FileOutputStream o = new FileOutputStream(new File(app.getFilesDir(), name));
-            o.write(text.getBytes("UTF-8"));
-            o.close();
+            Io.write(new File(app.getFilesDir(), name), text);
         } catch (Throwable ignored) {
         }
     }

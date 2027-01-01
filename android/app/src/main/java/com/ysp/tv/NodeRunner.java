@@ -3,19 +3,14 @@ package com.ysp.tv;
 import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
-import android.os.Build;
 import android.util.Log;
 
 import com.janeasystems.rn_nodejs_mobile.RNNodeJsMobileModule;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /**
  * 内置 Node.js 运行时 + iptv 服务启动器。
@@ -36,12 +31,6 @@ public final class NodeRunner {
     private static final String MARKER = ".installed-version";
 
     private static final AtomicBoolean started = new AtomicBoolean(false);
-    private static volatile boolean ready = false;
-
-    /** 解压完成（node 可能还没起）的回调。 */
-    public interface ExtractCallback {
-        void onExtracted(boolean ok, String error);
-    }
 
     private NodeRunner() {}
 
@@ -53,40 +42,6 @@ public final class NodeRunner {
         return new File(ctx.getFilesDir(), DATA_DIR);
     }
 
-    public static boolean isStarted() { return started.get(); }
-    public static boolean isReady() { return ready; }
-
-    /**
-     * 启动整条链：解压（如需）→ 起 Node 线程跑 iptv 服务。
-     * 幂等；解压在调用线程执行（建议后台线程）。
-     */
-    public static synchronized void start(final Context ctx, final ExtractCallback cb) {
-        final Context app = ctx.getApplicationContext();
-        if (started.getAndSet(true)) {
-            if (cb != null) cb.onExtracted(true, null);
-            return;
-        }
-        new Thread(new Runnable() {
-            @Override public void run() {
-                String err = null;
-                try {
-                    extractIfNeeded(app);
-                    installBootstrap(app);
-                    launchNode(app);
-                } catch (Throwable t) {
-                    Log.e(TAG, "node start failed", t);
-                    err = String.valueOf(t);
-                }
-                final String fe = err;
-                if (cb != null) cb.onExtracted(fe == null, fe);
-            }
-        }, "ysp-node-extract").start();
-    }
-
-    /**
-     * 同步执行整条启动链（供独立进程的 {@link IptvNodeService} 调用）。
-     * 返回 null = 成功（Node 已在起跑，就绪要靠 HTTP 轮询）；否则为错误描述。
-     */
     static void bootLog(Context ctx, String msg) {
         try {
             FileOutputStream o = new FileOutputStream(
@@ -96,6 +51,10 @@ public final class NodeRunner {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * 同步执行整条启动链（供独立进程的 {@link IptvNodeService} 调用）。
+     * 返回 null = 成功（Node 已在起跑，就绪要靠 HTTP 轮询）；否则为错误描述。
+     */
     public static String startSync(Context ctx) {
         final Context app = ctx.getApplicationContext();
         bootLog(app, "startSync pid=" + android.os.Process.myPid());
@@ -121,89 +80,30 @@ public final class NodeRunner {
     private static void extractIfNeeded(Context ctx) throws Exception {
         File dst = codeDir(ctx);
         File marker = new File(dst, MARKER);
-        int vc = versionCode(ctx);
-        boolean need = true;
-        if (marker.exists()) {
-            try {
-                java.io.BufferedReader r = new java.io.BufferedReader(
-                        new java.io.FileReader(marker));
-                String v = r.readLine();
-                r.close();
-                need = !("app" + vc + "-node").equals(v)
-                        && !("app" + vc + "-node-upd").equals(v);
-            } catch (Throwable ignored) {}
-        }
-        if (!need) return;
+        String want = "app" + versionCode(ctx) + "-node";     // 服务自己更新过的带 -upd 后缀
+        if (marker.exists() && Io.text(marker).startsWith(want)) return;
 
         // 清掉旧代码目录（数据目录不动）
-        deleteRecursively(dst);
+        Io.deleteTree(dst);
         dst.mkdirs();
-
-        InputStream in = ctx.getAssets().open("iptv.zip");
-        try {
-            unzip(in, dst);
-        } finally {
-            in.close();
-        }
-        writeMarker(marker, "app" + vc + "-node");
+        Io.unzip(ctx.getAssets().open("iptv.zip"), dst, name -> false);
+        Io.write(marker, want);
         Log.i(TAG, "iptv extracted to " + dst);
     }
 
     /**
      * 启动脚本随 APK 走，每次启动覆盖写入代码目录。上游源码包里没有它，
-     * 只靠 iptv.zip 自带的话，服务代码一更新 Node 就找不到入口文件。
+     * 服务代码一更新 Node 就会找不到入口文件。
      */
     private static void installBootstrap(Context ctx) throws IOException {
-        InputStream in = ctx.getAssets().open("iptv-bootstrap.mjs");
+        Io.write(new File(codeDir(ctx), "bootstrap.mjs"), Io.text(ctx.getAssets().open("iptv-bootstrap.mjs")));
+    }
+
+    /** 服务端代码更新（Updater 下载新版本）后调用：下次启动不要用内置 zip 覆盖它。 */
+    static void markUpdatedCode(Context ctx) {
         try {
-            FileOutputStream o = new FileOutputStream(new File(codeDir(ctx), "bootstrap.mjs"));
-            try {
-                byte[] buf = new byte[8192];
-                int k;
-                while ((k = in.read(buf)) > 0) o.write(buf, 0, k);
-            } finally {
-                o.close();
-            }
-        } finally {
-            in.close();
-        }
-    }
-
-    /** 依赖包里的类型声明 / sourcemap / 文档运行时用不到，占文件数三分之一，跳过以加快解压。 */
-    private static boolean unusedAtRuntime(String name) {
-        return name.contains("node_modules/")
-                && (name.endsWith(".map") || name.endsWith(".ts") || name.endsWith(".mts")
-                    || name.endsWith(".cts") || name.endsWith(".md"));
-    }
-
-    /** 服务端代码更新（Updater 下载新版本）后调用：不重解压内置 zip，只打标记。 */
-    public static void markUpdatedCode(Context ctx, String suffix) {
-        try {
-            File marker = new File(codeDir(ctx), MARKER);
-            int vc = versionCode(ctx);
-            writeMarker(marker, "app" + vc + "-node" + (suffix == null ? "" : suffix));
-        } catch (Throwable ignored) {}
-    }
-
-    /** 判断是否需要重新解压内置代码（升级 App 后）。 */
-    public static boolean needsExtract(Context ctx) {
-        File marker = new File(codeDir(ctx), MARKER);
-        if (!marker.exists()) return true;
-        try {
-            java.io.BufferedReader r = new java.io.BufferedReader(
-                    new java.io.FileReader(marker));
-            String v = r.readLine();
-            r.close();
-            return v == null || !v.startsWith("app" + versionCode(ctx) + "-node");
-        } catch (Throwable t) {
-            return true;
-        }
-    }
-
-    private static void writeMarker(File f, String v) throws IOException {
-        FileOutputStream o = new FileOutputStream(f);
-        o.write(v.getBytes("UTF-8"));
-        o.close();
+            Io.write(new File(codeDir(ctx), MARKER), "app" + versionCode(ctx) + "-node-upd");
+        } catch (IOException ignored) {}
     }
 
     private static int versionCode(Context ctx) {
@@ -214,55 +114,6 @@ public final class NodeRunner {
         } catch (PackageManager.NameNotFoundException e) {
             return 0;
         }
-    }
-
-    private static void deleteRecursively(File f) {
-        if (f == null || !f.exists()) return;
-        File[] cs = f.listFiles();
-        if (cs != null) {
-            for (File c : cs) deleteRecursively(c);
-        }
-        f.delete();
-    }
-
-    private static void unzip(InputStream in, File dst) throws IOException {
-        ZipInputStream z = new ZipInputStream(in);
-        byte[] buf = new byte[65536];
-        try {
-            ZipEntry e;
-            while ((e = z.getNextEntry()) != null) {
-                File out = new File(dst, sanitize(e.getName()));
-                if (e.isDirectory()) {
-                    out.mkdirs();
-                    continue;
-                }
-                if (unusedAtRuntime(e.getName())) continue;
-                File parent = out.getParentFile();
-                if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-                    throw new IOException("mkdirs failed: " + parent);
-                }
-                FileOutputStream o = new FileOutputStream(out);
-                try {
-                    int k;
-                    while ((k = z.read(buf)) > 0) o.write(buf, 0, k);
-                } finally {
-                    o.close();
-                }
-                z.closeEntry();
-            }
-        } finally {
-            z.close();
-        }
-    }
-
-    /** 防 zip 路径穿越（../）。 */
-    private static String sanitize(String name) {
-        String n = name.replace('\\', '/');
-        while (n.startsWith("/") || n.startsWith("../") || n.contains("/../")) {
-            n = n.startsWith("/") ? n.substring(1)
-                    : n.replace("../", "").replace("/../", "/");
-        }
-        return n;
     }
 
     // ===================== 启动 Node =====================
@@ -286,12 +137,6 @@ public final class NodeRunner {
                     // bootstrap.mjs 先设 mdataDir/process.chdir，再动态 import app.js
                     String[] args = {
                             "node",
-                            // --jitless：关掉 V8 JIT。JIT 需要匿名可执行内存
-                            // (execmem)，Android 16/17 与部分厂商 ROM(vivo 等)
-                            // 即使 targetSdk 28 也不再放行，进程会被 SELinux
-                            // 直接杀掉，表现为「内置服务启动不了」。iptv 服务
-                            // 是 I/O 型负载，无 JIT 性能足够。
-//                            "--jitless",
                             // 电视盒子内存有限，给服务端进程设个堆上限
                             "--max-old-space-size=384",
                             new File(code, "bootstrap.mjs").getAbsolutePath(),
@@ -316,6 +161,9 @@ public final class NodeRunner {
                     bootLog(app, "node crash: " + t);
                     Log.e(TAG, "node crash", t);
                 }
+                // Node 在一个进程里只能起一次。它自己退了就把进程也结束掉，主进程才知道要重启，
+                // 否则界面会一直停在「等待服务监听」
+                android.os.Process.killProcess(android.os.Process.myPid());
             }
         }, "ysp-node-main").start();
     }

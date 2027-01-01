@@ -21,22 +21,17 @@ import android.util.Log;
 public final class BuiltinService {
 
     private static final String TAG = "ysp-builtin";
-    private static final String PREFS = "ysp_tv_prefs";
     private static final String KEY_ENABLED = "builtin_node_enabled";
 
     private BuiltinService() {}
 
     /** 用户是否开启了内置服务（默认关）。 */
     public static boolean enabled(Context ctx) {
-        return ctx.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(KEY_ENABLED, false);
+        return Ui.prefs(ctx).getBoolean(KEY_ENABLED, false);
     }
 
     public static void setEnabled(Context ctx, boolean on) {
-        ctx.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putBoolean(KEY_ENABLED, on).apply();
+        Ui.prefs(ctx).edit().putBoolean(KEY_ENABLED, on).apply();
     }
 
     /** 设备内存页大小（字节）。取不到时按 4096 计。 */
@@ -78,6 +73,10 @@ public final class BuiltinService {
      */
     public static boolean runtimeCompatible() {
         return pageSize() <= 4096;
+    }
+
+    static String incompatibleReason() {
+        return "本机内存页 " + pageSize() / 1024 + "KB，内置 Node 运行时只支持 4KB 页";
     }
 
     /** 给设置界面看的一段设备信息。 */

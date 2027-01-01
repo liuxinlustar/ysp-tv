@@ -1109,6 +1109,10 @@
         S.switchVer = snap.ver;
         S.switchKey = snap.key;
         S.playTicks = 0;
+        // 节目名是上一个台的，不能带过来；等新台的节目单渲染出来再读
+        S.nowText = '';
+        lastNowAt = Date.now() - 24000;
+        nowTries = 0;
 
         try {
             if (pid && (wasParked || here !== pid) && vueSwitch(pid)) {
@@ -1125,15 +1129,6 @@
         if (clickChannelItem(labels)) {
             verifyOrFallback(url, snap, 3400);
             return 'CLICK';
-        }
-
-        var hooked = false;
-        if (typeof window.__yspSwitchToChannel === 'function') {
-            try { hooked = window.__yspSwitchToChannel(pid) !== false; } catch (e) {}
-        }
-        if (hooked) {
-            verifyOrFallback(url, snap, 2600);
-            return 'HOOK';
         }
 
         hardNav(url);
@@ -1166,7 +1161,7 @@
 
     /* ================= 心跳 ================= */
 
-    var lastNowAt = 0;
+    var lastNowAt = 0, nowTries = 0;
 
     function tick() {
         if (S.parked) return;
@@ -1203,6 +1198,7 @@
             try {
                 var t2 = readNowPlaying();
                 if (t2) S.nowText = t2;
+                else if (nowTries++ < 3) lastNowAt = nowMs - 25000;   // 节目单还没渲染出来，5 秒后再看
             } catch (e2) {}
         }
 
@@ -1326,17 +1322,8 @@
             return true;
         },
 
-        /** 只清浮层，不动播放器。 */
+        /** 停播待命，页面留着。 */
         park: function () { try { park(); } catch (e) {} return true; },
-
-        clean: function () {
-            try {
-                hideOffPath();
-                sweepAbove();
-                sweepFloats();
-            } catch (e) {}
-            return true;
-        },
 
         state: function () {
             return JSON.stringify({

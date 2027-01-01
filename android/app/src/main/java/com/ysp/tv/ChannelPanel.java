@@ -269,6 +269,7 @@ public final class ChannelPanel extends FrameLayout {
         String prog = provider == null ? "" : provider.programOf(index);
         String next = provider == null ? "" : provider.nextProgramOf(index);
         r.no.setText(String.valueOf(ch.no));
+        r.no.setTextScaleX(ch.no > 999 ? 0.75f : 1f);      // 四位数压窄一点，不折行
         r.name.setText(ch.shortName());
         r.sub.setText(ch.subName());
         r.sub.setVisibility(ch.subName().isEmpty() ? GONE : VISIBLE);
@@ -391,10 +392,6 @@ public final class ChannelPanel extends FrameLayout {
 
     public boolean isOpen() {
         return opened;
-    }
-
-    public int getSelected() {
-        return selected;
     }
 
     /** 收藏集合变化后调用，刷新星标和「收藏」页签内容。 */

@@ -15,7 +15,6 @@ import java.util.Set;
  */
 public final class Favorites {
 
-    private static final String PREFS = "ysp_tv_prefs";
     private static final String KEY_FAV = "favorites";
     private static final String KEY_LAST = "last_channel";
 
@@ -27,8 +26,7 @@ public final class Favorites {
             synchronized (Favorites.class) {
                 s = SP;
                 if (s == null) {
-                    s = ctx.getApplicationContext()
-                            .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    s = Ui.prefs(ctx);
                     renamePid(s, "600190405", "610007058");   // 吉林卫视换过编号
                     SP = s;
                 }

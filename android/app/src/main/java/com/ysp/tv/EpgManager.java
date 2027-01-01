@@ -3,9 +3,7 @@ package com.ysp.tv;
 import android.os.Process;
 import android.os.SystemClock;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -199,14 +197,9 @@ public final class EpgManager {
             c.setRequestProperty("Accept", "*/*");
             int code = c.getResponseCode();
             if (code != 200) return null;
-            InputStream in = c.getInputStream();
-            ByteArrayOutputStream bo = new ByteArrayOutputStream(8192);
-            byte[] buf = new byte[8192];
-            int k;
-            while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
-            in.close();
+            byte[] body = Io.readAll(c.getInputStream());
             done = true;
-            return parse(bo.toByteArray());
+            return parse(body);
         } finally {
             // 读完的连接留给下一个台用，几十个台不必各做一次 TLS 握手
             if (!done) c.disconnect();

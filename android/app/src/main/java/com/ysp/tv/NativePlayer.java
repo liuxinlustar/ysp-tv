@@ -5,7 +5,6 @@ import android.net.Uri;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.SurfaceView;
-import android.view.View;
 import android.widget.FrameLayout;
 
 import androidx.media3.common.C;
@@ -271,16 +270,5 @@ final class NativePlayer extends FrameLayout {
             lp.height = h;
         }
         surface.setLayoutParams(lp);
-    }
-
-    /** 排查卡顿用的一行统计。 */
-    String stats() {
-        if (player == null) return "idle";
-        androidx.media3.exoplayer.DecoderCounters c = player.getVideoDecoderCounters();
-        VideoSize v = player.getVideoSize();
-        return "state=" + player.getPlaybackState() + " pos=" + player.getCurrentPosition()
-                + " buf=" + player.getTotalBufferedDuration() + " " + v.width + "x" + v.height
-                + (c == null ? "" : " frames=" + c.renderedOutputBufferCount
-                        + " drop=" + c.droppedBufferCount);
     }
 }

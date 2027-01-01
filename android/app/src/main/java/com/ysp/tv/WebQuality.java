@@ -1,7 +1,6 @@
 package com.ysp.tv;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 
 /** 央视频网页频道的清晰度偏好。取值就是网页播放器自己的档位代号。 */
 final class WebQuality {
@@ -12,13 +11,8 @@ final class WebQuality {
 
     private WebQuality() {}
 
-    private static SharedPreferences sp(Context ctx) {
-        return ctx.getApplicationContext()
-                .getSharedPreferences("ysp_tv_prefs", Context.MODE_PRIVATE);
-    }
-
     private static int index(Context ctx) {
-        String v = sp(ctx).getString(KEY, VALUES[0]);
+        String v = Ui.prefs(ctx).getString(KEY, VALUES[0]);
         for (int i = 0; i < VALUES.length; i++) if (VALUES[i].equals(v)) return i;
         return 0;
     }
@@ -34,6 +28,6 @@ final class WebQuality {
     static String label(Context ctx) { return LABELS[index(ctx)]; }
 
     static void next(Context ctx) {
-        sp(ctx).edit().putString(KEY, VALUES[(index(ctx) + 1) % VALUES.length]).apply();
+        Ui.prefs(ctx).edit().putString(KEY, VALUES[(index(ctx) + 1) % VALUES.length]).apply();
     }
 }

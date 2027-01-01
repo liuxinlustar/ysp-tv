@@ -19,11 +19,10 @@ import android.widget.TextView;
 
 import androidx.core.content.FileProvider;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -54,7 +53,6 @@ public final class AppUpdater {
     }
 
     private static final String TAG = "ysp-appupd";
-    private static final String PREFS = "ysp_tv_prefs";
     private static final String KEY_LAST_APP_CHECK = "app_upd_last";
     private static final String KEY_SKIP_APP = "app_upd_skip";
     private static final String KEY_DOWNLOAD_MIRROR = "app_upd_mirror";
@@ -79,6 +77,7 @@ public final class AppUpdater {
 
     private static final long CHECK_INTERVAL_MS = 30 * 60 * 1000L; // 30min, was 12h causing missed same-day releases
     private static final int TIMEOUT_MS = 30_000;
+    private static final String USER_AGENT = "ysp-tv-app";
 
     private static final ExecutorService pool = Executors.newSingleThreadExecutor();
     private static final Handler ui = new Handler(Looper.getMainLooper());
@@ -86,25 +85,12 @@ public final class AppUpdater {
 
     private AppUpdater() {}
 
-    /** 是否电视形态（依据 Leanback / UI 模式判断）。 */
-    private static boolean isTv(Context ctx) {
-        android.content.pm.PackageManager pm = ctx.getPackageManager();
-        return pm.hasSystemFeature("android.software.leanback")
-                || (ctx.getResources().getConfiguration().uiMode
-                        & android.content.res.Configuration.UI_MODE_TYPE_MASK)
-                == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
-    }
-
-    private static android.content.SharedPreferences prefs(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-    }
-
     /** 静默检查（限频）。 */
     public static void checkSilently(final Activity act, final Listener l) {
         final Context ctx = act.getApplicationContext();
         // 用户在升级弹窗点过「取消」后不再自动检查弹出，后续手动检查
-        if (prefs(ctx).getBoolean(KEY_AUTO_DISABLED, false)) return;
-        long last = prefs(ctx).getLong(KEY_LAST_APP_CHECK, 0);
+        if (Ui.prefs(ctx).getBoolean(KEY_AUTO_DISABLED, false)) return;
+        long last = Ui.prefs(ctx).getLong(KEY_LAST_APP_CHECK, 0);
         if (System.currentTimeMillis() - last < CHECK_INTERVAL_MS) return;
         check(act, l, true);
     }
@@ -116,20 +102,20 @@ public final class AppUpdater {
             @Override public void run() {
                 String latest = null, body = "", apkName = null, err = null;
                 try {
-                    String json;
-                    try { json = httpGet(RELEASES_API); }
-                    catch (Throwable e1) {
+                    JSONObject rel;
+                    try {
+                        rel = new JSONObject(Io.getText(RELEASES_API, USER_AGENT, TIMEOUT_MS));
+                    } catch (Throwable e1) {
                         // 直连 api.github.com 国内常不通，失败改走第三方加速再试
-                        json = httpGet("https://gh-proxy.com/" + RELEASES_API);
+                        rel = new JSONObject(Io.getText(MIRROR_PREFIXES[1] + RELEASES_API,
+                                USER_AGENT, TIMEOUT_MS));
                     }
-                    prefs(act.getApplicationContext()).edit()
-                            .putLong(KEY_LAST_APP_CHECK, System.currentTimeMillis()).apply();
-                    latest = jsonField(json, "tag_name");
-                    body = jsonField(json, "body");
-                    apkName = pickApk(json, isTv(act.getApplicationContext()));
                     // 限流等错误响应里没有 tag_name，不能当成「已是最新」
-                    if (latest.isEmpty()) throw new Exception("no tag_name");
-                    latest = latest.replaceFirst("^v", "");
+                    String tag = rel.getString("tag_name").replaceFirst("^v", "");
+                    body = rel.optString("body");
+                    apkName = pickApk(rel);
+                    latest = tag;
+                    Ui.prefs(act).edit().putLong(KEY_LAST_APP_CHECK, System.currentTimeMillis()).apply();
                 } catch (Throwable t) {
                     Log.w(TAG, "release api failed", t);
                     err = "网络不通（直连 GitHub 可能较慢）";
@@ -143,11 +129,8 @@ public final class AppUpdater {
                             if (!silent) l.onDone(false, fErr);
                             return;
                         }
-                        // 注意：不能拿 versionCode（30 这类小整数）与解析出的
-                        // 语义版本（2.0.0→2000000）比，否则已是最新版也会反复提示。
-                        int cur = versionCodeOf(versionNameOf(act.getApplicationContext()));
-                        if (cur >= versionCodeOf(fLatest)
-                                || (silent && fLatest.equals(prefs(act.getApplicationContext())
+                        if (!Updater.isNewer(fLatest, versionNameOf(act))
+                                || (silent && fLatest.equals(Ui.prefs(act.getApplicationContext())
                                         .getString(KEY_SKIP_APP, "")))) {
                             if (!silent) l.onDone(true, "已是最新版本 " + versionNameOf(act));
                             return;
@@ -161,15 +144,8 @@ public final class AppUpdater {
 
     /** 上次选择的下载线路下标（默认直连）。 */
     private static int savedMirrorIndex(Context ctx) {
-        int i = prefs(ctx).getInt(KEY_DOWNLOAD_MIRROR, 0);
+        int i = Ui.prefs(ctx).getInt(KEY_DOWNLOAD_MIRROR, 0);
         return (i >= 0 && i < MIRROR_PREFIXES.length) ? i : 0;
-    }
-
-    /** 下载 APK 并调起系统安装器（用上次选择的线路）。 */
-    public static void downloadAndInstall(final Activity act, final String version,
-                                          final String apkName, final Listener l) {
-        downloadAndInstall(act, version, apkName,
-                savedMirrorIndex(act.getApplicationContext()), l);
     }
 
     /**
@@ -177,11 +153,11 @@ public final class AppUpdater {
      * mirrorIndex 选下载线路（0=直连，其余为第三方加速镜像），加速失败
      * 自动回退直连重试一次。
      */
-    public static void downloadAndInstall(final Activity act, final String version,
+    private static void downloadAndInstall(final Activity act, final String version,
                                           final String apkName, final int mirrorIndex,
                                           final Listener l) {
         if (!busy.compareAndSet(false, true)) return;
-        prefs(act.getApplicationContext())
+        Ui.prefs(act.getApplicationContext())
                 .edit().putInt(KEY_DOWNLOAD_MIRROR, mirrorIndex).apply();
         pool.execute(new Runnable() {
             @Override public void run() {
@@ -226,7 +202,7 @@ public final class AppUpdater {
     }
 
     public static void skip(Context ctx, String version) {
-        prefs(ctx).edit().putString(KEY_SKIP_APP, version).apply();
+        Ui.prefs(ctx).edit().putString(KEY_SKIP_APP, version).apply();
     }
 
     /** 标准更新弹窗：立即更新 / 忽略此版本 / 取消。 */
@@ -303,7 +279,7 @@ public final class AppUpdater {
                 })
                 .setNegativeButton("取消", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        prefs(act.getApplicationContext()).edit()
+                        Ui.prefs(act.getApplicationContext()).edit()
                                 .putBoolean(KEY_AUTO_DISABLED, true).apply();
                     }
                 })
@@ -318,22 +294,6 @@ public final class AppUpdater {
         } catch (Throwable t) {
             return "?";
         }
-    }
-
-    /** "1.5.3" → 1*1000000 + 5*1000 + 3；容忍 "v" 前缀与不足三段。 */
-    private static int versionCodeOf(String v) {
-        if (v == null) return 0;
-        String s = v.trim().replaceFirst("^v", "");
-        String[] ps = s.split("[.\\-]");
-        int out = 0;
-        int[] w = {1000000, 1000, 1};
-        for (int i = 0; i < 3 && i < ps.length; i++) {
-            try {
-                out += Integer.parseInt(ps[i].trim()) * w[i];
-            } catch (Throwable ignored) {
-            }
-        }
-        return out;
     }
 
     /**
@@ -357,100 +317,35 @@ public final class AppUpdater {
         return APK_PREFIX + version + "-" + abi + ".apk";
     }
 
-    private static String pickApk(String json, boolean tv) {
-        java.util.regex.Pattern p = java.util.regex.Pattern.compile(
-                "\"name\"\\s*:\\s*\"([^\"]+\\.apk)\"");
-        java.util.regex.Matcher m = p.matcher(json);
+    private static String pickApk(JSONObject release) {
+        JSONArray assets = release.optJSONArray("assets");
         String abi = Build.SUPPORTED_ABIS.length > 0
                 ? Build.SUPPORTED_ABIS[0].toLowerCase(Locale.ROOT) : "";
         String fallback = null;
-        while (m.find()) {
-            String name = m.group(1);
+        for (int i = 0; assets != null && i < assets.length(); i++) {
+            String name = assets.optJSONObject(i).optString("name");
             if (!isOwnApk(name)) continue;
-            if (!abi.isEmpty() && name.toLowerCase(Locale.ROOT).contains("-" + abi + ".")) return name;
+            if (!abi.isEmpty() && name.contains("-" + abi + ".")) return name;
             if (fallback == null) fallback = name;
         }
         return fallback;
     }
 
-    private static String jsonField(String json, String key) {
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("\"" + key + "\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
-                .matcher(json);
-        return m.find() ? m.group(1).replace("\\n", "\n").replace("\\r", "") : "";
-    }
-
-    private static String httpGet(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(TIMEOUT_MS);
-        c.setReadTimeout(TIMEOUT_MS);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "ysp-tv-app");
-        c.setRequestProperty("Accept", "*/*");
-        int code = c.getResponseCode();
-        if (code != 200) throw new Exception("HTTP " + code);
-        InputStream in = c.getInputStream();
-        java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int k;
-        while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
-        in.close();
-        c.disconnect();
-        return new String(bo.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
-    }
-
     private static File downloadToCache(Context ctx, String url, String name) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(TIMEOUT_MS);
-        c.setReadTimeout(TIMEOUT_MS * 6);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "ysp-tv-app");
-        int code = c.getResponseCode();
-        // GitHub release 附件会 302 到 objects.githubusercontent.com，手动跟进
-        if (code == 301 || code == 302) {
-            String loc = c.getHeaderField("Location");
-            c.disconnect();
-            return downloadToCache(ctx, loc, name);
-        }
-        if (code != 200) throw new Exception("HTTP " + code);
-
         File dir = new File(ctx.getCacheDir(), "update");
-        if (!dir.exists()) dir.mkdirs();
-        // 以前下载的安装包每个八十多兆，留着只会占满电视那点存储
-        File[] old = dir.listFiles();
-        if (old != null) for (File f : old) f.delete();
+        // 以前下载的安装包每个几十兆，留着只会占满电视那点存储
+        Io.deleteTree(dir);
+        dir.mkdirs();
         File out = new File(dir, name);
-        InputStream in = c.getInputStream();
-        FileOutputStream fo = new FileOutputStream(out);
-        byte[] buf = new byte[65536];
-        int k;
-        while ((k = in.read(buf)) > 0) fo.write(buf, 0, k);
-        fo.close();
-        in.close();
-        c.disconnect();
+        Io.download(url, USER_AGENT, TIMEOUT_MS, TIMEOUT_MS * 6, out);
         return out;
     }
 
     private static void installApk(Activity act, File apk) {
-        Intent intent = new Intent(Intent.ACTION_VIEW);
-        Uri uri;
-        if (Build.VERSION.SDK_INT >= 24) {
-            uri = FileProvider.getUriForFile(act, act.getPackageName() + ".fileprovider", apk);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } else {
-            uri = Uri.fromFile(apk);
-        }
-        intent.setDataAndType(uri, "application/vnd.android.package-archive");
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            act.startActivity(intent);
-        } catch (Throwable t) {
-            // 部分 ROM 缺 FileProvider 授权；退回普通 ACTION_VIEW
-            Intent i2 = new Intent(Intent.ACTION_VIEW);
-            i2.setDataAndType(Uri.fromFile(apk), "application/vnd.android.package-archive");
-            i2.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            act.startActivity(i2);
-        }
+        Uri uri = FileProvider.getUriForFile(act, act.getPackageName() + ".fileprovider", apk);
+        act.startActivity(new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     private static void toast(final Activity act, final String msg) {

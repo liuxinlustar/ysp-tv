@@ -8,19 +8,13 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /**
  * 内置 iptv 服务自动更新。
@@ -45,7 +39,6 @@ public final class Updater {
     }
 
     private static final String TAG = "ysp-upd";
-    private static final String PREFS = "ysp_tv_prefs";
     private static final String KEY_LAST_CHECK = "iptv_upd_last";
     private static final String KEY_SKIP_VERSION = "iptv_upd_skip";
     private static final String KEY_AUTO_DISABLED = "iptv_upd_auto_disabled";
@@ -61,6 +54,7 @@ public final class Updater {
 
     private static final long CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000L;
     private static final int TIMEOUT_MS = 20_000;
+    private static final String USER_AGENT = "ysp-tv-app";
 
     private static final ExecutorService pool = Executors.newSingleThreadExecutor();
     private static final Handler ui = new Handler(Looper.getMainLooper());
@@ -73,9 +67,11 @@ public final class Updater {
     /** 静默检查（限频 24h，跳过用户点过「忽略」的版本）。 */
     public static void checkSilently(final Activity act, final Listener l) {
         final Context ctx = act.getApplicationContext();
+        // 没在用内置服务（或还没解压过）时提示更新毫无意义，点了也更新不了
+        if (!BuiltinService.enabled(ctx) || !IptvSource.isLocal(ctx) || currentVersion(ctx).isEmpty()) return;
         // 用户在升级弹窗点过「取消」后不再自动检查弹出，后续手动检查
-        if (prefs(ctx).getBoolean(KEY_AUTO_DISABLED, false)) return;
-        long last = prefs(ctx).getLong(KEY_LAST_CHECK, 0);
+        if (Ui.prefs(ctx).getBoolean(KEY_AUTO_DISABLED, false)) return;
+        long last = Ui.prefs(ctx).getLong(KEY_LAST_CHECK, 0);
         if (System.currentTimeMillis() - last < CHECK_INTERVAL_MS) return;
         checkNow(act, l, true);
     }
@@ -85,41 +81,41 @@ public final class Updater {
         if (!busy.compareAndSet(false, true)) return;
         pool.execute(new Runnable() {
             @Override public void run() {
-                String latest = null, notes = null, err = null;
+                String latest = null, notes = null;
                 try {
-                    String json = httpGet(RELEASE_API, TIMEOUT_MS);
-                    latest = jsonTag(json);
-                    notes = jsonNotes(json);
+                    JSONObject rel = new JSONObject(Io.getText(RELEASE_API, USER_AGENT, TIMEOUT_MS));
+                    latest = rel.getString("tag_name");
+                    notes = rel.optString("name");
                 } catch (Throwable t) {
                     Log.w(TAG, "release api failed", t);
                 }
                 if (latest == null) {
                     try {
-                        String pkg = httpGet(RAW_VERSION, TIMEOUT_MS);
-                        latest = pkgVersion(pkg);
+                        // 下载按 tag 拼地址，tag 带 v
+                        latest = "v" + new JSONObject(Io.getText(RAW_VERSION, USER_AGENT, TIMEOUT_MS))
+                                .getString("version");
                     } catch (Throwable t2) {
                         Log.w(TAG, "raw fallback failed", t2);
                     }
                 }
                 // 查成功才记时间，否则一次断网就会让自动检查停一整天
                 if (latest != null) {
-                    prefs(act.getApplicationContext())
+                    Ui.prefs(act.getApplicationContext())
                             .edit().putLong(KEY_LAST_CHECK, System.currentTimeMillis()).apply();
                 }
                 final String fLatest = latest;
                 final String fNotes = notes;
-                final String fErr = err != null ? err : (latest == null ? "网络不通" : null);
+                
                 ui.post(new Runnable() {
                     @Override public void run() {
                         busy.set(false);
                         if (l == null) return;
                         if (fLatest == null) {
-                            if (!silent) l.onUpdateDone(false, fErr);
+                            if (!silent) l.onUpdateDone(false, "网络不通");
                             return;
                         }
                         String cur = currentVersion(act.getApplicationContext());
-                        if (isSame(fLatest, cur)
-                                || !isNewer(fLatest, cur)
+                        if (!isNewer(fLatest, cur)
                                 || (silent && isSkipped(act.getApplicationContext(), fLatest))) {
                             if (!silent) l.onUpdateDone(true, "已是最新版本 " + cur);
                             return;
@@ -149,7 +145,7 @@ public final class Updater {
                 } finally {
                     // 半途失败也要收拾，几十 MB 的包和解压目录不能一直占着存储
                     File dir = act.getApplicationContext().getFilesDir();
-                    rmdir(new File(dir, "iptv-update"));
+                    Io.deleteTree(new File(dir, "iptv-update"));
                     new File(dir, "iptv-update.zip").delete();
                 }
                 final boolean fok = ok;
@@ -176,21 +172,16 @@ public final class Updater {
         // 1. 下载（github.com 直链失败走 codeload）
         //    直接写文件：几十 MB 的包整个放内存里，电视盒子容易 OOM
         try {
-            downloadTo(ZIP_PRIMARY + tag + ".zip", zipFile);
+            Io.download(ZIP_PRIMARY + tag + ".zip", USER_AGENT, TIMEOUT_MS, TIMEOUT_MS * 6, zipFile);
         } catch (Throwable primary) {
             Log.w(TAG, "primary download failed, fallback", primary);
-            downloadTo(ZIP_FALLBACK + tag, zipFile);
+            Io.download(ZIP_FALLBACK + tag, USER_AGENT, TIMEOUT_MS, TIMEOUT_MS * 6, zipFile);
         }
 
         // 2. 解压到临时目录（源码 zip 顶层带 iptv-<版本>/ 前缀，剥掉）
-        rmdir(tmpDir);
+        Io.deleteTree(tmpDir);
         tmpDir.mkdirs();
-        InputStream in = new FileInputStream(zipFile);
-        try {
-            unzip(in, tmpDir);
-        } finally {
-            in.close();
-        }
+        Io.unzip(new FileInputStream(zipFile), tmpDir, Updater::unused);
         File src = stripTopDir(tmpDir);
         if (src == null || !new File(src, "app.js").exists()) {
             throw new Exception("包内没有 app.js，源不完整");
@@ -199,45 +190,31 @@ public final class Updater {
         // 3. 源码包不带 node_modules，沿用现有的；新版若多了依赖就不能只换代码
         String missing = missingDependency(src, new File(codeDir, "node_modules"));
         if (missing != null) {
-            rmdir(tmpDir);
-            zipFile.delete();
             throw new Exception("新版本需要额外依赖 " + missing + "，请等待应用整包更新");
         }
 
         // 4. 换目录；任何一步失败都退回旧代码
         File oldDir = new File(ctx.getFilesDir(), "iptv-old");
-        rmdir(oldDir);
+        Io.deleteTree(oldDir);
         if (!codeDir.renameTo(oldDir)) throw new Exception("旧代码目录改名失败");
         if (!src.renameTo(codeDir)) {
             oldDir.renameTo(codeDir);
             throw new Exception("新代码目录就位失败");
         }
         if (!new File(oldDir, "node_modules").renameTo(new File(codeDir, "node_modules"))) {
-            rmdir(codeDir);
+            Io.deleteTree(codeDir);
             oldDir.renameTo(codeDir);
             throw new Exception("node_modules 迁移失败");
         }
-        rmdir(oldDir);
-        rmdir(tmpDir);
-        zipFile.delete();
+        Io.deleteTree(oldDir);
 
-        NodeRunner.markUpdatedCode(ctx, "-upd");
+        NodeRunner.markUpdatedCode(ctx);
         return "已更新到 " + tag + "，重启应用生效";
     }
 
     /** 新版 package.json 里声明、但本机 node_modules 没有的第一个依赖；都有则返回 null。 */
     private static String missingDependency(File src, File nodeModules) throws Exception {
-        FileInputStream in = new FileInputStream(new File(src, "package.json"));
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        try {
-            byte[] buf = new byte[8192];
-            int k;
-            while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
-        } finally {
-            in.close();
-        }
-        org.json.JSONObject deps = new org.json.JSONObject(
-                new String(bo.toByteArray(), StandardCharsets.UTF_8)).optJSONObject("dependencies");
+        JSONObject deps = new JSONObject(Io.text(new File(src, "package.json"))).optJSONObject("dependencies");
         if (deps == null) return null;
         java.util.Iterator<String> it = deps.keys();
         while (it.hasNext()) {
@@ -249,58 +226,29 @@ public final class Updater {
 
     // ===================== 版本工具 =====================
 
-    /** 本地服务代码的版本（读 codeDir/package.json）。 */
+    /** 本地服务代码的版本（读 codeDir/package.json），没装过返回空串。 */
     public static String currentVersion(Context ctx) {
         try {
-            File f = new File(NodeRunner.codeDir(ctx), "package.json");
-            if (!f.exists()) return "";
-            FileInputStream in = new FileInputStream(f);
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int k;
-            while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
-            in.close();
-            return pkgVersion(new String(bo.toByteArray(), StandardCharsets.UTF_8));
-        } catch (Throwable t) {
+            return new JSONObject(Io.text(new File(NodeRunner.codeDir(ctx), "package.json")))
+                    .optString("version");
+        } catch (Exception e) {
             return "";
         }
     }
 
-    private static String pkgVersion(String json) {
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("\"version\"\\s*:\\s*\"([^\"]+)\"")
-                .matcher(json);
-        return m.find() ? m.group(1) : "";
-    }
-
-    private static String jsonTag(String json) {
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("\"tag_name\"\\s*:\\s*\"([^\"]+)\"")
-                .matcher(json);
-        return m.find() ? m.group(1) : null;
-    }
-
-    private static String jsonNotes(String json) {
-        java.util.regex.Matcher m = java.util.regex.Pattern
-                .compile("\"name\"\\s*:\\s*\"([^\"]+)\"")
-                .matcher(json);
-        return m.find() ? m.group(1) : "";
+    /** 仓库里的截图和给别的播放器准备的图标，几十兆，装到电视上没用。 */
+    private static boolean unused(String name) {
+        return name.contains("/Resources/") || name.contains("/logo-remote/");
     }
 
     /** x.y.z 比较：a 是否新于 b。容忍 "v" 前缀与不足三段的版本。 */
-    private static boolean isNewer(String a, String b) {
+    static boolean isNewer(String a, String b) {
         if (b == null || b.isEmpty()) return true;
         int[] va = parts(a), vb = parts(b);
         for (int i = 0; i < 3; i++) {
             if (va[i] != vb[i]) return va[i] > vb[i];
         }
         return false;
-    }
-
-    private static boolean isSame(String a, String b) {
-        if (b == null || b.isEmpty()) return false;
-        int[] va = parts(a), vb = parts(b);
-        return va[0] == vb[0] && va[1] == vb[1] && va[2] == vb[2];
     }
 
     private static int[] parts(String v) {
@@ -316,83 +264,14 @@ public final class Updater {
     // ===================== 忽略版本 =====================
 
     public static void skipVersion(Context ctx, String version) {
-        prefs(ctx).edit().putString(KEY_SKIP_VERSION, version).apply();
+        Ui.prefs(ctx).edit().putString(KEY_SKIP_VERSION, version).apply();
     }
 
     private static boolean isSkipped(Context ctx, String version) {
-        return version.equals(prefs(ctx).getString(KEY_SKIP_VERSION, ""));
+        return version.equals(Ui.prefs(ctx).getString(KEY_SKIP_VERSION, ""));
     }
 
-    private static android.content.SharedPreferences prefs(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-    }
-
-    // ===================== HTTP / 文件 =====================
-
-    private static String httpGet(String url, int timeout) throws Exception {
-        return new String(download(url), StandardCharsets.UTF_8);
-    }
-
-    private static byte[] download(String url) throws Exception {
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        copyUrl(url, bo);
-        return bo.toByteArray();
-    }
-
-    private static void downloadTo(String url, File file) throws Exception {
-        FileOutputStream fo = new FileOutputStream(file);
-        try {
-            copyUrl(url, fo);
-        } finally {
-            fo.close();
-        }
-    }
-
-    private static void copyUrl(String url, java.io.OutputStream out) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(TIMEOUT_MS);
-        c.setReadTimeout(TIMEOUT_MS * 6);
-        c.setInstanceFollowRedirects(true);
-        // GitHub API 必须带 UA
-        c.setRequestProperty("User-Agent", "ysp-tv-app/1.3 (Android; +https://github.com/akiralereal/iptv)");
-        c.setRequestProperty("Accept", "*/*");
-        int code = c.getResponseCode();
-        if (code == 301 || code == 302) {
-            String loc = c.getHeaderField("Location");
-            c.disconnect();
-            copyUrl(loc, out); // 手动跟进跨协议重定向
-            return;
-        }
-        if (code != 200) throw new Exception("HTTP " + code + " " + url);
-        InputStream in = c.getInputStream();
-        byte[] buf = new byte[65536];
-        int k;
-        while ((k = in.read(buf)) > 0) out.write(buf, 0, k);
-        in.close();
-        c.disconnect();
-    }
-
-    private static void unzip(InputStream in, File dst) throws Exception {
-        ZipInputStream z = new ZipInputStream(in);
-        byte[] buf = new byte[65536];
-        ZipEntry e;
-        while ((e = z.getNextEntry()) != null) {
-            String name = e.getName().replace('\\', '/');
-            while (name.contains("..")) name = name.replace("..", "_");
-            File out = new File(dst, name);
-            if (e.isDirectory()) { out.mkdirs(); continue; }
-            File parent = out.getParentFile();
-            if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-                throw new Exception("mkdirs failed: " + parent);
-            }
-            FileOutputStream o = new FileOutputStream(out);
-            int k;
-            while ((k = z.read(buf)) > 0) o.write(buf, 0, k);
-            o.close();
-            z.closeEntry();
-        }
-        z.close();
-    }
+    // ===================== 目录 =====================
 
     /** 源码 zip 顶层是 iptv-<版本>/，剥掉返回内层目录。 */
     private static File stripTopDir(File root) {
@@ -402,13 +281,6 @@ public final class Updater {
             if (c.isDirectory() && new File(c, "package.json").exists()) return c;
         }
         return cs.length == 1 && cs[0].isDirectory() ? cs[0] : null;
-    }
-
-    private static void rmdir(File f) {
-        if (f == null || !f.exists()) return;
-        File[] cs = f.listFiles();
-        if (cs != null) for (File c : cs) rmdir(c);
-        f.delete();
     }
 
     // ===================== 弹窗与重启 =====================
@@ -432,7 +304,7 @@ public final class Updater {
                 .setMessage(sb.toString())
                 .setPositiveButton("立即更新", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        toast(act, "正在下载更新，完成后会提示重启…");
+                        Ui.toastLong(act, "正在下载更新，完成后会提示重启…");
                         applyUpdate(act, latest, new Listener() {
                             @Override public void onUpdateAvailable(String c, String lt, String n) {}
 
@@ -440,7 +312,7 @@ public final class Updater {
                                 if (ok) {
                                     confirmRestart(act, message);
                                 } else {
-                                    toast(act, "更新失败：" + message);
+                                    if (!act.isFinishing()) Ui.toastLong(act, "更新失败：" + message);
                                 }
                             }
                         });
@@ -453,7 +325,7 @@ public final class Updater {
                 })
                 .setNegativeButton("取消", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        prefs(act.getApplicationContext()).edit()
+                        Ui.prefs(act.getApplicationContext()).edit()
                                 .putBoolean(KEY_AUTO_DISABLED, true).apply();
                     }
                 })
@@ -499,12 +371,4 @@ public final class Updater {
         }, "ysp-restart").start();
     }
 
-    private static void toast(final Activity act, final String msg) {
-        if (act.isFinishing()) return;
-        act.runOnUiThread(new Runnable() {
-            @Override public void run() {
-                android.widget.Toast.makeText(act, msg, android.widget.Toast.LENGTH_LONG).show();
-            }
-        });
-    }
 }

@@ -5,13 +5,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -40,11 +34,13 @@ public final class IptvSource {
     }
 
     private static final String TAG = "ysp-iptv";
-    private static final String PREFS = "ysp_tv_prefs";
     private static final String KEY_SERVER = "iptv_server";
     /** 内置 Node 服务的地址（NodeRunner 启动在本机 1905 端口）。 */
-    public static final String LOCAL_SERVER = "http://127.0.0.1:1905";
+    static final int LOCAL_PORT = 1905;
+    public static final String LOCAL_SERVER = "http://127.0.0.1:" + LOCAL_PORT;
     private static final int TIMEOUT_MS = 15_000;
+    private static final String USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private final ExecutorService pool = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -72,9 +68,7 @@ public final class IptvSource {
     public static String server(Context ctx) {
         String s = cacheServer;
         if (!s.isEmpty()) return s;
-        s = ctx.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getString(KEY_SERVER, "");
+        s = Ui.prefs(ctx).getString(KEY_SERVER, "");
         cacheServer = s;
         return s.isEmpty() ? LOCAL_SERVER : s;
     }
@@ -91,13 +85,7 @@ public final class IptvSource {
         while (v.endsWith("/")) v = v.substring(0, v.length() - 1);
         if (v.equals(LOCAL_SERVER)) v = ""; // 本机地址等于默认值，存空
         cacheServer = v;
-        ctx.getApplicationContext()
-                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString(KEY_SERVER, v).apply();
-    }
-
-    public static boolean configured(Context ctx) {
-        return !server(ctx).isEmpty();
+        Ui.prefs(ctx).edit().putString(KEY_SERVER, v).apply();
     }
 
     /** 拼播放列表地址（mpass 部署的密码前缀由用户直接写进地址里）。 */
@@ -124,7 +112,7 @@ public final class IptvSource {
                 String body = null, error = null;
                 List<Channel> list = null;
                 try {
-                    body = httpGet(playlistUrl(srv));
+                    body = Io.getText(playlistUrl(srv), USER_AGENT, TIMEOUT_MS);
                     // 服务刚启动、列表还没生成时会以 200 返回「获取失败」四个字
                     if (!body.trim().startsWith("#EXTM3U")) throw new Exception("播放列表尚未生成");
                     if (!body.equals(prev)) {
@@ -175,7 +163,7 @@ public final class IptvSource {
                 List<Channel> list = new ArrayList<>();
                 try {
                     if (cacheFile.exists()) {
-                        String raw = readAll(new FileInputStream(cacheFile));
+                        String raw = Io.text(cacheFile);
                         int nl = raw.indexOf('\n');
                         // 首行记录来源地址，换过服务器的旧缓存不能用
                         if (nl > 0 && raw.substring(0, nl).equals(srv)) {
@@ -216,43 +204,10 @@ public final class IptvSource {
     private void writeCache(String srv, String body) {
         File tmp = new File(cacheFile.getPath() + ".tmp");
         try {
-            FileOutputStream o = new FileOutputStream(tmp);
-            try {
-                o.write((srv + "\n" + body).getBytes(StandardCharsets.UTF_8));
-            } finally {
-                o.close();
-            }
+            Io.write(tmp, srv + "\n" + body);
             if (!tmp.renameTo(cacheFile)) tmp.delete();
         } catch (Throwable t) {
             Log.w(TAG, "write cache failed: " + t);
-        }
-    }
-
-    private static String httpGet(String url) throws Exception {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(TIMEOUT_MS);
-        c.setReadTimeout(TIMEOUT_MS);
-        c.setInstanceFollowRedirects(true);
-        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
-        try {
-            int code = c.getResponseCode();
-            if (code != 200) throw new Exception("HTTP " + code);
-            return readAll(c.getInputStream());
-        } finally {
-            c.disconnect();
-        }
-    }
-
-    private static String readAll(InputStream in) throws Exception {
-        try {
-            ByteArrayOutputStream bo = new ByteArrayOutputStream(64 * 1024);
-            byte[] buf = new byte[16384];
-            int k;
-            while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
-            return new String(bo.toByteArray(), StandardCharsets.UTF_8);
-        } finally {
-            in.close();
         }
     }
 
