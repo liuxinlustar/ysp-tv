@@ -9,31 +9,27 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-/** 启动阶段的各种弹窗：开源说明、迁移提示、启动失败、上次异常、网页内核过旧。 */
+/** 启动阶段的各种弹窗：迁移提示、启动失败、上次异常、网页内核过旧；以及设置里的开源说明。 */
 final class StartupDialogs {
 
     private static final String TAG = "ysp-tv";
-    private static final String KEY_HIDDEN = "startup_notice_hidden";
     private static final String KEY_YOUSHI = "youshi_notice_2_1_1_shown";
     private static final String YOUSHI_URL = "https://mp.weixin.qq.com/s/InCBFlkR8FR9M4VLbGHFHw";
 
     private StartupDialogs() {}
 
-    /** 启动时的说明弹窗，没有要弹的就直接执行 after。 */
+    /** 2.1.1 首次启动提示一次优视直播迁移，其余时候直接执行 after。 */
     static void notice(Activity act, Runnable after) {
-        // 仅 2.1.1 首次启动强制显示一次优视直播迁移提示；后续版本恢复原弹窗。
         if (youshiPending(act)) showNotice(act, true, after);
-        else if (Ui.prefs(act).getBoolean(KEY_HIDDEN, false)) after.run();
-        else showNotice(act, false, after);
+        else after.run();
     }
 
-    /** 设置里重看开源说明（忽略不再提示）。 */
+    /** 设置里查看开源说明。 */
     static void reviewNotice(Activity act) {
         showNotice(act, false, () -> {});
     }
@@ -109,16 +105,6 @@ final class StartupDialogs {
             capLp.topMargin = (int) (10 * density);
             qrCol.addView(caption, capLp);
 
-            if (!youshi) {
-                CheckBox noMore = new CheckBox(act);
-                noMore.setText("不再提示");
-                noMore.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16 * scale);
-                noMore.setChecked(Ui.prefs(act).getBoolean(KEY_HIDDEN, false));
-                // 勾选即落盘，不能等点「知道了」：用户可能直接按返回或 HOME
-                noMore.setOnCheckedChangeListener((b, checked) ->
-                        Ui.prefs(act).edit().putBoolean(KEY_HIDDEN, checked).commit());
-                qrCol.addView(noMore);
-            }
             layout.addView(qrCol, new LinearLayout.LayoutParams(landscape ? wrap : match, wrap));
 
             ScrollView scroll = new ScrollView(act);

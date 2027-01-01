@@ -77,17 +77,29 @@ public final class NodeRunner {
 
     // ===================== 解压 =====================
 
+    /**
+     * 磁盘上的服务代码是否属于当前安装的 App（含随后在线更新过的）。
+     * App 刚升级、新代码还没解压时为 false，这时磁盘上的版本号是旧的，不能拿来用。
+     */
+    static boolean codeCurrent(Context ctx) {
+        try {
+            File marker = new File(codeDir(ctx), MARKER);
+            // 服务自己更新过的带 -upd 后缀
+            return marker.exists() && Io.text(marker).startsWith("app" + versionCode(ctx) + "-node");
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
     private static void extractIfNeeded(Context ctx) throws Exception {
+        if (codeCurrent(ctx)) return;
         File dst = codeDir(ctx);
-        File marker = new File(dst, MARKER);
-        String want = "app" + versionCode(ctx) + "-node";     // 服务自己更新过的带 -upd 后缀
-        if (marker.exists() && Io.text(marker).startsWith(want)) return;
 
         // 清掉旧代码目录（数据目录不动）
         Io.deleteTree(dst);
         dst.mkdirs();
         Io.unzip(ctx.getAssets().open("iptv.zip"), dst, name -> false);
-        Io.write(marker, want);
+        Io.write(new File(dst, MARKER), "app" + versionCode(ctx) + "-node");
         Log.i(TAG, "iptv extracted to " + dst);
     }
 

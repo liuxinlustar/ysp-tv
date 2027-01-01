@@ -13,11 +13,14 @@
 """
 import collections, concurrent.futures, json, math, pathlib, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
 
-ROOT_DEPS = ['node-fetch', 'proxy-chain', 'qrcode', 'socks', 'undici']
+# quickjs 两个包是 extractors/nantong 动态 import 的，漏掉不会报启动错误，只会少频道
+ROOT_DEPS = ['@jitl/quickjs-wasmfile-release-sync', 'node-fetch', 'proxy-chain', 'qrcode',
+             'quickjs-emscripten-core', 'socks', 'undici']
 SKIP_DEPS = {'qrcode': {'yargs'}}              # 只有它的命令行工具才用
 # 根目录的 IPTV*.m3u 看着像数据，其实服务启动时要读，不能删。bootstrap.mjs 由 App 每次启动时写入
 DROP = ['Resources', 'logo-remote', 'Dockerfile', 'docker-compose.yml', 'bump-version.js',
-        'fetchURLByAndroid720p.js', 'package-lock.json', 'bootstrap.mjs']
+        'fetchURLByAndroid720p.js', 'package-lock.json', 'bootstrap.mjs',
+        'scripts', '.github', '.gitignore', '.gitattributes', '.dockerignore']
 DEAD_SUFFIX = ('.map', '.ts', '.mts', '.cts', '.md', '.markdown', '.flow')
 STUB = '''// 安卓上没有可用的 Chrome，真正的 puppeteer 只会白占安装包。
 const fail = async () => { throw new Error('此设备不支持浏览器功能') }
@@ -114,10 +117,18 @@ def mp4(src):
 def main(src, out):
     with tempfile.TemporaryDirectory() as t:
         root = pathlib.Path(t)
-        zipfile.ZipFile(src).extractall(root)
+        with zipfile.ZipFile(src) as z:
+            for info in z.infolist():
+                # 系统自带的 zip 命令不写 UTF-8 标记，照默认解出来中文台标全是乱码文件名，取图 404
+                if not info.flag_bits & 0x800:
+                    info.filename = info.filename.encode('cp437').decode('utf8')
+                z.extract(info, root)
         for d in DROP:
             p = root / d
             shutil.rmtree(p) if p.is_dir() else p.unlink(missing_ok=True)
+        for p in list(root.rglob('*.md')):          # 上游各目录的说明文档，运行时不读
+            if 'node_modules' not in p.relative_to(root).parts:
+                p.unlink()
         nm = root / 'node_modules'
         keep = closure(nm)
         for p in list(nm.iterdir()):

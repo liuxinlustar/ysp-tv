@@ -107,7 +107,7 @@ final class SettingsDialog {
             host.checkAppUpdate();
         });
         row("查看内置服务日志", this::showLog);
-        row("重看开源说明", () -> StartupDialogs.reviewNotice(act));
+        row("开源说明", () -> StartupDialogs.reviewNotice(act));
 
         // 管理后台 + 局域网订阅（服务开启时才有意义）
         final String ip = on ? lanIp() : null;

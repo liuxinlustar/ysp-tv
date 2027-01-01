@@ -67,8 +67,8 @@ public final class Updater {
     /** 静默检查（限频 24h，跳过用户点过「忽略」的版本）。 */
     public static void checkSilently(final Activity act, final Listener l) {
         final Context ctx = act.getApplicationContext();
-        // 没在用内置服务（或还没解压过）时提示更新毫无意义，点了也更新不了
-        if (!BuiltinService.enabled(ctx) || !IptvSource.isLocal(ctx) || currentVersion(ctx).isEmpty()) return;
+        // 没在用内置服务、或当前 App 自带的代码还没解压时，提示更新毫无意义
+        if (!BuiltinService.enabled(ctx) || !IptvSource.isLocal(ctx) || !NodeRunner.codeCurrent(ctx)) return;
         // 用户在升级弹窗点过「取消」后不再自动检查弹出，后续手动检查
         if (Ui.prefs(ctx).getBoolean(KEY_AUTO_DISABLED, false)) return;
         long last = Ui.prefs(ctx).getLong(KEY_LAST_CHECK, 0);
@@ -78,6 +78,10 @@ public final class Updater {
 
     /** 手动检查（设置里点「检查更新」）。 */
     public static void checkNow(final Activity act, final Listener l, final boolean silent) {
+        if (!NodeRunner.codeCurrent(act)) {
+            if (!silent && l != null) l.onUpdateDone(false, "内置服务还没解压，开启并等它启动后再试");
+            return;
+        }
         if (!busy.compareAndSet(false, true)) return;
         pool.execute(new Runnable() {
             @Override public void run() {

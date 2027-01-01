@@ -137,7 +137,7 @@ public class MainActivity extends Activity {
         }
         // 网页进程崩溃后界面会自动重建，这时该直接接着播，不是用户重新打开
         if (savedInstanceState != null) return;
-        // 启动先弹开源说明（可关闭）；关掉后再报上次启动异常，避免两个弹窗叠在一起。
+        // 有迁移提示就等它关掉再报上次启动异常，避免两个弹窗叠在一起。
         final boolean needReport =
                 lastBootFailed || CrashGuard.lastCrash(this).length() > 0;
         StartupDialogs.notice(this, () -> {
