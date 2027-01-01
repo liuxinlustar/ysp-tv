@@ -24,8 +24,19 @@ final class Lines {
     /** 清晰度不够的线路：网页能放 1080P，宁可慢两三秒也走网页。隔一阵再看它有没有变清楚。 */
     private static final long LOW_MS = 30 * 24 * 60 * 60 * 1000L;
     private static final String LOW_KEY = "low:";
-    /** 低于这个高度算不够清晰（1080P 有的源是 1072 之类的高度，留点余量）。 */
-    static final int MIN_HEIGHT = 1000;
+    /** 低于这个高度算不够清晰（1080P 有的源是 1072 之类的高度，留点余量）；手动选了低档就按那一档算。 */
+    static int minHeight(Context ctx) {
+        String q = WebQuality.get(ctx);
+        return "shd".equals(q) ? 700 : "hd".equals(q) ? 520 : 1000;
+    }
+
+    /** 清晰度设置变了：以前按旧标准判的「不够清晰」作废。 */
+    static void forgetLow(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        SharedPreferences.Editor e = p.edit();
+        for (String k : p.getAll().keySet()) if (k.startsWith(LOW_KEY)) e.remove(k);
+        e.apply();
+    }
 
     /** 台名 → 线路，由列表解析线程整体替换。 */
     private static volatile Map<String, List<String>> table = Collections.emptyMap();
@@ -134,7 +145,8 @@ final class Lines {
             if (c.getResponseCode() != 200) return false;
             java.io.InputStream in = c.getInputStream();
             byte[] b = new byte[64];
-            int n = in.read(b);
+            int n = 0, k;       // 一次 read 可能只给几个字节，读够再判断
+            while (n < b.length && (k = in.read(b, n, b.length - n)) > 0) n += k;
             in.close();
             // 光清单就要三秒多的线路，起播一定超时
             if (SystemClock.elapsedRealtime() - t0 > 3000) return false;

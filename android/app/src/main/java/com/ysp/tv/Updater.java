@@ -146,6 +146,11 @@ public final class Updater {
                 } catch (Throwable t) {
                     Log.e(TAG, "update failed", t);
                     msg = String.valueOf(t.getMessage());
+                } finally {
+                    // 半途失败也要收拾，几十 MB 的包和解压目录不能一直占着存储
+                    File dir = act.getApplicationContext().getFilesDir();
+                    rmdir(new File(dir, "iptv-update"));
+                    new File(dir, "iptv-update.zip").delete();
                 }
                 final boolean fok = ok;
                 final String fmsg = msg;

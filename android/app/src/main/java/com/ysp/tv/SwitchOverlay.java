@@ -86,8 +86,10 @@ public final class SwitchOverlay extends FrameLayout {
         TextView hint = new TextView(ctx);
         boolean hasTouch = false;
         try {
-            hasTouch = ctx.getPackageManager()
-                    .hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN);
+            // 有些电视盒子也报告有触屏，电视系统一律按遥控器提示
+            android.content.pm.PackageManager pm = ctx.getPackageManager();
+            hasTouch = pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
+                    && !pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK);
         } catch (Throwable ignored) {
         }
         hint.setText(hasTouch

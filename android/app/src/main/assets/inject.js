@@ -42,7 +42,7 @@
         nowText: '',          // 从网页里读到的「正在播」
         nowAt: 0,
         pausedSince: 0,
-        hidden: [],
+        hidden: 0,            // 只记个数：存节点会让网页删掉的元素一直占着内存
         lastDeep: 0,
         parked: !!window.__YSPTV_PARK   // 原生播放器在播，网页只待命
     };
@@ -96,7 +96,7 @@
             el.style.setProperty('display', 'none', 'important');
             el.setAttribute(HIDDEN_ATTR, why || '1');
             el.__yspHidden = true;
-            S.hidden.push(el);
+            S.hidden++;
         } catch (e) {}
     }
 
@@ -978,6 +978,8 @@
     /** 播放器是否真的重新加载了片源（换台成功的判据）。 */
     function reloadedSince(snap) {
         if (!S.video) return false;
+        // 停掉旧台也会清空地址、触发 emptied；没有新片源就不算
+        if (!S.video.getAttribute('src') && !S.video.srcObject && !S.video.querySelector('source')) return false;
         if (S.video !== snap.video) return true;      // video 元素被换掉了
         if (S.mediaVer > snap.ver) return true;       // 触发了 loadstart / emptied / loadedmetadata
         if (videoKey() !== snap.key) return true;     // 源地址变了
@@ -1064,9 +1066,16 @@
     }
 
     /** 软换台之后盯一会儿；播放器没重新加载就退回整页跳转。 */
-    function verifyOrFallback(url, snap, budgetMs) {
-        var t0 = Date.now();
+    function verifyOrFallback(url, snap, budgetMs, pid) {
+        var t0 = Date.now(), again = false;
         var timer = setInterval(function () {
+            // 取流接口偶尔收了请求就不回，别干等到整页重载：原地再要一次地址
+            if (pid && !again && S.switching && !reloadedSince(snap) && Date.now() - t0 > 5000) {
+                again = true;
+                bridge('log', 'no source yet, ask again');
+                try { vueSwitch(pid); } catch (e) {}
+                return;
+            }
             if (!S.switching || reloadedSince(snap) || Date.now() - t0 > budgetMs) {
                 clearInterval(timer);
                 if (!reloadedSince(snap)) hardNav(url);
@@ -1103,7 +1112,7 @@
 
         try {
             if (pid && (wasParked || here !== pid) && vueSwitch(pid)) {
-                verifyOrFallback(url, snap, 9000);
+                verifyOrFallback(url, snap, 12000, pid);
                 return 'VUE';
             }
         } catch (e0) {}
@@ -1337,7 +1346,7 @@
                 readyState: S.video ? S.video.readyState : -1,
                 currentTime: S.video ? S.video.currentTime : -1,
                 now: S.nowText,
-                hidden: S.hidden.length,
+                hidden: S.hidden,
                 url: String(location.href).slice(0, 300)
             });
         }

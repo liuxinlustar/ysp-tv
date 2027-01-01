@@ -72,18 +72,23 @@ public final class CrashGuard {
      * @return true = 上一次启动没有正常走完（Java 崩溃或原生崩溃都可能）
      */
     public static boolean beginBoot(Context ctx) {
-        Context app = ctx.getApplicationContext();
+        final Context app = ctx.getApplicationContext();
         File dir = logDir(app);
         boolean dirty = new File(dir, BOOT_FILE).exists();
-        try {
-            // 把系统记录的退出原因落一份到日志目录：就算接下来继续闪退、
-            // 界面上的弹窗根本来不及看，用户也能用文件管理器直接打开这个文件
-            String exit = lastExitInfo(app);
-            if (exit.isEmpty()) exit = "（本机 Android 版本过低，无退出记录）";
-            writeText(app, "exit-info.txt",
-                    describeHeader() + "\n退出记录：\n" + exit);
-        } catch (Throwable ignored) {
-        }
+        // 把系统记录的退出原因落一份到日志目录：就算接下来继续闪退、
+        // 界面上的弹窗根本来不及看，用户也能用文件管理器直接打开这个文件。
+        // 要跨进程查询还要解析堆栈，放后台，别拖慢首屏
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String exit = lastExitInfo(app);
+                    if (exit.isEmpty()) exit = "（本机 Android 版本过低，无退出记录）";
+                    writeText(app, "exit-info.txt",
+                            describeHeader() + "\n退出记录：\n" + exit);
+                } catch (Throwable ignored) {
+                }
+            }
+        }, "ysp-exit-info").start();
         try {
             writeText(app, BOOT_FILE,
                     new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)

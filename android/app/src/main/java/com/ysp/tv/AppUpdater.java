@@ -416,6 +416,9 @@ public final class AppUpdater {
 
         File dir = new File(ctx.getCacheDir(), "update");
         if (!dir.exists()) dir.mkdirs();
+        // 以前下载的安装包每个八十多兆，留着只会占满电视那点存储
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old) f.delete();
         File out = new File(dir, name);
         InputStream in = c.getInputStream();
         FileOutputStream fo = new FileOutputStream(out);

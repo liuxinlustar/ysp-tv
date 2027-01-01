@@ -1,5 +1,8 @@
 package com.ysp.tv;
 
+import android.os.Process;
+import android.os.SystemClock;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,6 +19,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -62,7 +66,21 @@ public final class EpgManager {
 
     private final String userAgent;
     private final Map<String, List<Program>> cache = new ConcurrentHashMap<>();
-    private final ExecutorService pool = Executors.newFixedThreadPool(6);
+    private final ExecutorService pool = Executors.newFixedThreadPool(3, new ThreadFactory() {
+        @Override public Thread newThread(final Runnable r) {
+            return new Thread(new Runnable() {
+                @Override public void run() {
+                    // 节目单晚几秒没关系，别和正在播的画面抢 CPU
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                    r.run();
+                }
+            }, "ysp-epg");
+        }
+    });
+    /** 节目单按天给，手上这份还盖得住现在就不用每十分钟重下；隔两小时再拿一次，跟上临时调整。 */
+    private static final long FRESH_MS = 2 * 60 * 60 * 1000L;
+    /** pid → 上次取到的时刻（elapsedRealtime）。 */
+    private final Map<String, Long> fetchedAt = new ConcurrentHashMap<>();
     private volatile Listener listener;
 
     public EpgManager(String userAgent) {
@@ -121,19 +139,26 @@ public final class EpgManager {
 
     /** 并发抓取全部频道的节目单（外部直播源频道没有央视频节目单，跳过）。 */
     public void refreshAll(final List<Channel> channels) {
-        int n = 0;
+        List<Channel> due = new ArrayList<>();
         for (Channel ch : channels) {
-            if (ch.isExternal()) continue;
-            n++;
+            if (!ch.isExternal() && !fresh(ch.pid)) due.add(ch);
         }
-        final AtomicInteger left = new AtomicInteger(n);
-        for (final Channel ch : channels) {
-            if (ch.isExternal()) continue;
+        if (due.isEmpty()) {
+            // 不用下载，但「正在播」可能已经换了一个节目
+            Listener l = listener;
+            if (l != null) l.onEpgUpdated();
+            return;
+        }
+        final AtomicInteger left = new AtomicInteger(due.size());
+        for (final Channel ch : due) {
             pool.execute(new Runnable() {
                 @Override public void run() {
                     try {
                         List<Program> ps = fetch(ch.pid);
-                        if (ps != null && !ps.isEmpty()) cache.put(ch.pid, ps);
+                        if (ps != null && !ps.isEmpty()) {
+                            cache.put(ch.pid, ps);
+                            fetchedAt.put(ch.pid, SystemClock.elapsedRealtime());
+                        }
                     } catch (Throwable ignored) {
                         // 单个台失败不影响其它台
                     } finally {
@@ -147,6 +172,15 @@ public final class EpgManager {
         }
     }
 
+    private boolean fresh(String pid) {
+        Long at = fetchedAt.get(pid);
+        List<Program> ps = cache.get(pid);
+        if (at == null || ps == null || SystemClock.elapsedRealtime() - at > FRESH_MS) return false;
+        long now = System.currentTimeMillis() / 1000L;
+        for (Program p : ps) if (p.st > 0 && p.st <= now && now < p.et) return true;
+        return false;
+    }
+
     public void shutdown() {
         pool.shutdownNow();
     }
@@ -155,6 +189,7 @@ public final class EpgManager {
 
     private List<Program> fetch(String pid) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(EPG_BASE + pid).openConnection();
+        boolean done = false;
         try {
             c.setConnectTimeout(8000);
             c.setReadTimeout(8000);
@@ -170,9 +205,11 @@ public final class EpgManager {
             int k;
             while ((k = in.read(buf)) > 0) bo.write(buf, 0, k);
             in.close();
+            done = true;
             return parse(bo.toByteArray());
         } finally {
-            c.disconnect();
+            // 读完的连接留给下一个台用，几十个台不必各做一次 TLS 握手
+            if (!done) c.disconnect();
         }
     }
 

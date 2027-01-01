@@ -453,7 +453,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        dlp.topMargin = (int) (40 * k);
+        dlp.topMargin = (int) (96 * k);     // 让开右上角的时钟
         dlp.rightMargin = (int) (40 * k);
         root.addView(digitOsd, dlp);
 
@@ -1495,7 +1495,7 @@ public class MainActivity extends Activity {
     /** 线路不到 1080P，而网页有：记下来，改走网页。 */
     private void lineTooLow(String url, int height) {
         Channel ch = channels.get(currentIndex);
-        if (height >= Lines.MIN_HEIGHT || lowLinesOk || !url.equals(pendingPlayUrl)
+        if (height >= Lines.minHeight(this) || lowLinesOk || !url.equals(pendingPlayUrl)
                 || ch.isExternal() || ch.lineOnly() || !nativePlayer.active()) return;
         ui.removeCallbacks(lineTimeout);
         Log.i(TAG, "line only " + height + "p: " + url);
@@ -1997,6 +1997,7 @@ public class MainActivity extends Activity {
         rowDefn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 WebQuality.next(MainActivity.this);
+                Lines.forgetLow(MainActivity.this);
                 rowDefn.setText("央视频网页频道清晰度：" + WebQuality.label(MainActivity.this)
                         + "（换台后生效）");
                 web.evaluateJavascript("window.__YSPTV_DEFN='"

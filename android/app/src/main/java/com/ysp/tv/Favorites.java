@@ -29,11 +29,23 @@ public final class Favorites {
                 if (s == null) {
                     s = ctx.getApplicationContext()
                             .getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                    renamePid(s, "600190405", "610007058");   // 吉林卫视换过编号
                     SP = s;
                 }
             }
         }
         return s;
+    }
+
+    /** 频道编号变了：收藏和上次频道跟着换，不然升级后就丢了。 */
+    private static void renamePid(SharedPreferences s, String from, String to) {
+        Set<String> fav = raw(s);
+        if (fav.contains(from)) {
+            Set<String> next = new LinkedHashSet<>();
+            for (String p : fav) next.add(p.equals(from) ? to : p);
+            s.edit().putStringSet(KEY_FAV, next).apply();
+        }
+        if (from.equals(s.getString(KEY_LAST, ""))) s.edit().putString(KEY_LAST, to).apply();
     }
 
     /** 收藏某个台。 */

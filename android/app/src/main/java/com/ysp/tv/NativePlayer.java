@@ -61,6 +61,11 @@ final class NativePlayer extends FrameLayout {
     private boolean started;
     private boolean asProgressive;
     private int retry;
+    private long lastErrorAt;
+    /** 上次出错之后恢复播放的时刻。 */
+    private long readyAt;
+    /** 恢复后稳定播了这么久，之前的重试次数就不算了。 */
+    private static final long RETRY_RESET_MS = 60_000L;
     private boolean quick;
     private int rebuffers;
     private long firstRebufferAt;
@@ -162,6 +167,9 @@ final class NativePlayer extends FrameLayout {
 
             @Override public void onPlaybackStateChanged(int state) {
                 removeCallbacks(longStall);
+                if (state == Player.STATE_READY && readyAt <= lastErrorAt) {
+                    readyAt = android.os.SystemClock.elapsedRealtime();
+                }
                 if (state != Player.STATE_BUFFERING || !started) return;
                 postDelayed(longStall, 5000);
                 long now = android.os.SystemClock.elapsedRealtime();
@@ -214,6 +222,10 @@ final class NativePlayer extends FrameLayout {
             start();
             return;
         }
+        // 连看几小时难免偶尔断一下，每次都该有完整的重试机会，不能累计到第三次就放弃
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (started && readyAt > lastErrorAt && now - readyAt > RETRY_RESET_MS) retry = 0;
+        lastErrorAt = now;
         if (++retry <= MAX_RETRY) {
             final String failed = url;
             postDelayed(new Runnable() {
