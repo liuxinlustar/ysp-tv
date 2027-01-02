@@ -184,7 +184,26 @@ final class Lines {
         e.putLong(LOW_KEY + url, System.currentTimeMillis()).apply();
     }
 
-    private static boolean lowRes(Context ctx, String url) {
+    /** 替身没放出来，多久内不再试：来回换台时不能每次都白等，但多半是偶然，也不该让人一直看低清。 */
+    private static final long TWIN_BAD_MS = 10 * 60 * 1000L;
+    private static final String TWIN_BAD_KEY = "twinbad:";
+
+    /** 直播源频道对应的内置频道（网页有 1080P）；没有同名的、或最近放不出来时返回 null。 */
+    static Channel twin(Context ctx, Channel ext) {
+        String k = key(ext.name);
+        for (Channel c : Channel.all()) {
+            if (c.lineOnly() || !k.equals(key(c.name)) && !k.equals(key(c.shortName()))) continue;
+            long age = System.currentTimeMillis() - prefs(ctx).getLong(TWIN_BAD_KEY + c.pid, 0L);
+            return age >= 0 && age < TWIN_BAD_MS ? null : c;
+        }
+        return null;
+    }
+
+    static void markTwinBad(Context ctx, Channel twin) {
+        prefs(ctx).edit().putLong(TWIN_BAD_KEY + twin.pid, System.currentTimeMillis()).apply();
+    }
+
+    static boolean lowRes(Context ctx, String url) {
         long age = System.currentTimeMillis() - prefs(ctx).getLong(LOW_KEY + url, 0L);
         return age >= 0 && age < LOW_MS;
     }

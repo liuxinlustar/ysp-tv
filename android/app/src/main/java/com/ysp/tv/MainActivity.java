@@ -48,6 +48,8 @@ public class MainActivity extends Activity {
     private static final long SWITCH_TIMEOUT_MS = 20_000L;
     /** 网页从零加载时的换台超时。 */
     private static final long COLD_TIMEOUT_MS = 45_000L;
+    /** 放替身时有现成的原线路可退，不用等那么久。 */
+    private static final long TWIN_TIMEOUT_MS = 12_000L;
 
     /** 播放器确实在加载（已挂片源/在缓冲）时，额外宽限的时间。 */
     private static final long EXTRA_WAIT_MS = 10_000L;
@@ -91,6 +93,11 @@ public class MainActivity extends Activity {
     private String chromeVersion = "";
 
     private int currentIndex = 0;
+    /**
+     * 替身：用户选的是直播源里的某个台，但那条线路不到 1080P，实际改放同名的内置频道。
+     * currentIndex 仍指着用户选的那个，上下键、列表光标、收藏才不会跳到别处去。
+     */
+    private Channel twin = null;
     private long lastBackAt = 0L;
     /** 0 = 主源（央视频），1 = 备用源（央视网）。 */
     private int attempt = 0;
@@ -168,7 +175,7 @@ public class MainActivity extends Activity {
         nativePlayer = new NativePlayer(this, desktopUa, new NativePlayer.Listener() {
             @Override public void onStarted() {
                 ui.removeCallbacks(lineTimeout);
-                Channel ch = channels.get(currentIndex);
+                Channel ch = playing();
                 if (!ch.isExternal()) Lines.markGood(MainActivity.this, ch, pendingPlayUrl);
                 onPictureReady();
                 // 网页还没加载过：等画面稳了在后台备好，之后换到网页频道才快
@@ -177,7 +184,7 @@ public class MainActivity extends Activity {
 
             @Override public void onStalling(String url) {
                 if (!url.equals(pendingPlayUrl)) return;
-                if (!channels.get(currentIndex).isExternal()) lineFailed("stalling");
+                if (!playing().isExternal()) lineFailed("stalling");
             }
 
             @Override public void onVideoHeight(final String url, final int height) {
@@ -194,12 +201,12 @@ public class MainActivity extends Activity {
 
             @Override public void onFailed(String url, boolean tryWeb) {
                 if (!url.equals(pendingPlayUrl)) return;
-                if (!channels.get(currentIndex).isExternal()) {
+                if (!playing().isExternal()) {
                     lineFailed("error");
                 } else if (tryWeb) {
                     webOnlyUrl = url;
                     nativePlayer.stop();
-                    navigateExternal(channels.get(currentIndex));
+                    navigateExternal(playing());
                 } else {
                     onExternalFatal(url);
                 }
@@ -300,7 +307,7 @@ public class MainActivity extends Activity {
                     @Override public void run() {
                         if (panel.isOpen()) panel.refreshPrograms();
                         if (overlay.isShowing()) {
-                            overlay.updateProgram(epg.nowPlaying(channels.get(currentIndex).pid));
+                            overlay.updateProgram(epg.nowPlaying(playing().pid));
                         }
                     }
                 });
@@ -419,7 +426,7 @@ public class MainActivity extends Activity {
      * 首台走网页时，等画面出来再启动它；首台本身要靠它的，立即启动。
      */
     private void bootIptvWhenQuiet() {
-        Channel cur = channels.get(currentIndex);
+        Channel cur = playing();
         if (!waiting || cur.lineOnly() || needsLocalNode(cur)
                 || !IptvSource.isLocal(this) || !BuiltinService.enabled(this)) {
             bootIptvService();
@@ -507,8 +514,7 @@ public class MainActivity extends Activity {
         }
         progress.hide();
         if (!stoppedPlayback) Ui.toastLong(this, msg);
-        if (waiting && (needsLocalNode(channels.get(currentIndex))
-                || channels.get(currentIndex).lineOnly())) {
+        if (waiting && (needsLocalNode(playing()) || playing().lineOnly())) {
             fail("内置直播源服务未运行，按 OK 选其它频道");
         }
     }
@@ -532,7 +538,7 @@ public class MainActivity extends Activity {
         iptv.refresh(iptvListener);
         Lines.probe(this);
         // 开机恢复的是直播源频道：之前在等服务，现在可以真正起播了
-        Channel cur = channels.get(currentIndex);
+        Channel cur = playing();
         if (waiting && (needsLocalNode(cur) || cur.lineOnly())) switchTo(currentIndex);
     }
 
@@ -893,7 +899,7 @@ public class MainActivity extends Activity {
         jsReady = true;
         // 注入后同步一次当前频道，避免硬跳转（如备用源）之后两边状态不一致
         web.evaluateJavascript("window.__YSPTV&&window.__YSPTV.setChannel(" + currentIndex
-                + ",'" + channels.get(currentIndex).pid + "')", null);
+                + ",'" + playing().pid + "')", null);
     }
 
     private String readAsset(String name) {
@@ -978,7 +984,7 @@ public class MainActivity extends Activity {
         if (!waiting) return;
         Log.i(TAG, "picture after " + (SystemClock.uptimeMillis() - switchedAt) + "ms via "
                 + (nativePlayer.active() ? "native " + pendingPlayUrl : "web")
-                + " ch=" + channels.get(currentIndex).name);
+                + " ch=" + playing().name + (twin == null ? "" : " (twin)"));
         waiting = false;
         stuck = false;
         attempt = 0;
@@ -1001,6 +1007,11 @@ public class MainActivity extends Activity {
             freshStart = false;
         }
         e.apply();
+    }
+
+    /** 实际在放的频道；用户选的那个始终是 channels.get(currentIndex)。 */
+    private Channel playing() {
+        return twin != null ? twin : channels.get(currentIndex);
     }
 
     /** 换台时刻，用来统计出画面耗时。 */
@@ -1032,7 +1043,7 @@ public class MainActivity extends Activity {
         pendingPlayUrl = lineQueue.remove(0);
         parkWeb();
         nativePlayer.play(pendingPlayUrl, true);
-        Channel ch = channels.get(currentIndex);
+        Channel ch = playing();
         ui.postDelayed(lineTimeout, ch.lineOnly() ? 12_000L
                 : Lines.proven(this, ch, pendingPlayUrl) ? LINE_TIMEOUT_MS : 3000L);
         return true;
@@ -1040,18 +1051,46 @@ public class MainActivity extends Activity {
 
     /** 线路不到 1080P，而网页有：记下来，改走网页。 */
     private void lineTooLow(String url, int height) {
-        Channel ch = channels.get(currentIndex);
+        Channel ch = playing();
         if (height >= Lines.minHeight(this) || lowLinesOk || !url.equals(pendingPlayUrl)
-                || ch.isExternal() || ch.lineOnly() || !nativePlayer.active()) return;
+                || ch.lineOnly() || !nativePlayer.active()) return;
+        Channel better = ch.isExternal() ? Lines.twin(this, ch) : ch;
+        if (better == null) return;
         ui.removeCallbacks(lineTimeout);
         Log.i(TAG, "line only " + height + "p: " + url);
         Lines.markLow(this, ch, url);    // 线路本身是通的，不能记成坏线路，网页放不了时还要靠它
-        leaveLine(ch);
+        if (better != ch) useTwin(better);
+        else leaveLine(ch);
+    }
+
+    /** 用户选的直播源线路不合用，改放同名的内置频道。 */
+    private void useTwin(Channel t) {
+        twin = t;
+        lineQueue = Lines.of(this, t, service.ready(), false);
+        leaveLine(t);
+    }
+
+    /** 替身放不出来：回到用户选的那条线路，清晰度低也认了。 */
+    private void dropTwin() {
+        Log.i(TAG, "twin failed: " + twin.name);
+        if (online()) Lines.markTwinBad(this, twin);    // 断网不能算替身的错
+        twin = null;
+        lowLinesOk = true;
+        lineQueue = new ArrayList<>();
+        attempt = 0;
+        grantedExtra = false;
+        lastReadyState = -1;
+        lastHasSrc = false;
+        ignorePlayingUntil = SystemClock.uptimeMillis() + PLAYING_GUARD_MS;
+        overlay.setStatus("高清线路没出画面，换回原来的线路…");
+        Channel ch = channels.get(currentIndex);
+        startWatchdog(ch);
+        navigate(ch);
     }
 
     private void lineFailed(String why) {
         ui.removeCallbacks(lineTimeout);
-        Channel ch = channels.get(currentIndex);
+        Channel ch = playing();
         if (ch.isExternal() || !nativePlayer.active()) return;
         Log.i(TAG, "line " + why + ": " + pendingPlayUrl);
         // 内置服务刚启动时还在抓频道，头一次取线路本来就慢，这时的失败不算数
@@ -1066,7 +1105,7 @@ public class MainActivity extends Activity {
         if (waiting) return;
         waiting = true;
         switchedAt = SystemClock.uptimeMillis();
-        overlay.show(ch, epg == null ? "" : epg.nowPlaying(ch.pid));
+        overlay.show(channels.get(currentIndex), epg == null ? "" : epg.nowPlaying(ch.pid));
     }
 
     /** 放弃当前线路，换下一条；没有了就走网页。 */
@@ -1094,9 +1133,15 @@ public class MainActivity extends Activity {
 
     /** 播放页重试多次后仍失败：起播阶段直接报失败，播着播着断流则重新起播一次。 */
     private void onExternalFatal(String url) {
-        Channel ch = channels.get(currentIndex);
+        Channel ch = playing();
         if (!ch.isExternal() || !url.equals(pendingPlayUrl) || stuck) return;
-        if (waiting) fail("这个频道暂时播不了，按 OK 换台");
+        // lowLinesOk：刚从替身退回来的，别再绕回去
+        Channel t = waiting && !lowLinesOk ? Lines.twin(this, ch) : null;
+        if (t != null) {
+            Log.i(TAG, "line dead, use twin: " + url);
+            if (online()) Lines.markLow(this, ch, url);    // 下次直接放替身，不再白等重试
+            useTwin(t);
+        } else if (waiting) fail("这个频道暂时播不了，按 OK 换台");
         else switchTo(currentIndex);
     }
 
@@ -1107,7 +1152,10 @@ public class MainActivity extends Activity {
     private void switchTo(int index) {
         if (index < 0 || index >= channels.size()) return;
         currentIndex = index;
-        Channel ch = channels.get(index);
+        Channel picked = channels.get(index);
+        // 已知这条线路不够清晰：直接放替身，不用先闪一下低清画面
+        twin = picked.isExternal() && Lines.lowRes(this, picked.extUrl) ? Lines.twin(this, picked) : null;
+        Channel ch = playing();
 
         attempt = 0;
         stuck = false;
@@ -1121,7 +1169,7 @@ public class MainActivity extends Activity {
         ignorePlayingUntil = SystemClock.uptimeMillis() + PLAYING_GUARD_MS;
 
         String prog = epg == null ? "" : epg.nowPlaying(ch.pid);
-        overlay.show(ch, prog);
+        overlay.show(picked, prog);
 
         lastReadyState = -1;
         lastHasSrc = false;
@@ -1159,7 +1207,7 @@ public class MainActivity extends Activity {
             boolean up = online();
             if (!up && (waiting || stuck)) lostPicture = true;
             boolean frozen = !waiting && !stuck && !nativePlayer.active()
-                    && !channels.get(currentIndex).isExternal()
+                    && !playing().isExternal()
                     && lastPlayAt > 0 && now - lastPlayAt > FREEZE_MS;
             if (frozen) lostPicture = true;
             if (!up || !(frozen || stuck && lostPicture) || panel.isOpen()
@@ -1201,6 +1249,11 @@ public class MainActivity extends Activity {
                     return;
                 }
 
+                if (twin != null) {
+                    dropTwin();
+                    return;
+                }
+
                 if (attempt == 0) {
                     String fb = ch.fallbackUrl();
                     if (fb != null) {
@@ -1238,7 +1291,8 @@ public class MainActivity extends Activity {
         };
         fbAttempted = false;
         // 网页还没加载完时，老电视光启动就要二十来秒，太早切到更重的备用页只会更慢
-        ui.postDelayed(watchdog, webWarm ? SWITCH_TIMEOUT_MS : COLD_TIMEOUT_MS);
+        ui.postDelayed(watchdog, !webWarm ? COLD_TIMEOUT_MS
+                : twin != null ? TWIN_TIMEOUT_MS : SWITCH_TIMEOUT_MS);
     }
 
     /** 当前这次换台是否已经重试过（卫视没有央视网备用源时用）。 */
@@ -1272,7 +1326,7 @@ public class MainActivity extends Activity {
     private final Runnable retryLine = new Runnable() {
         @Override public void run() {
             if (!waiting || stoppedPlayback || nativePlayer.active() || isFinishing()) return;
-            Channel ch = channels.get(currentIndex);
+            Channel ch = playing();
             if (!ch.lineOnly()) return;
             lineQueue = Lines.of(MainActivity.this, ch, service.ready(), false);
             navigate(ch);
@@ -1471,7 +1525,7 @@ public class MainActivity extends Activity {
 
     /** 回看：弹出当天节目单，选已播/正在播节目即回看（央视频 48 台）。 */
     private void showReplay() {
-        Channel ch = channels.get(currentIndex);
+        Channel ch = playing();
         if (ch.isExternal()) {
             Ui.toast(this, "内置源暂不支持回看，请切到央视频频道");
             return;

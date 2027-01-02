@@ -11,6 +11,8 @@ Android 电视 / 手机直播 App（`com.ysp.tv`，纯 Java，没有 Kotlin 代�
 | 网页 | 内置 48 个台的默认路径 | WebView 打开 `yangshipin.cn`，`assets/inject.js` 负责换台、清浮层、选清晰度、上报状态 |
 | 原生 | 内置源频道，以及有省台公开线路的卫视 | media3 ExoPlayer 硬解（`NativePlayer`），地址来自内置 Node 服务 |
 
+用户从直播源分组里选的台，如果线路不到 1080P 或放不了，而 1～48 号里有同名的台，就改放那个内置频道（代码里叫“替身”，`twin`）：`currentIndex` 仍是用户选的，实际在放的用 `playing()` 取，两者不要混用。替身 12 秒没画面就退回原线路，10 分钟内不再试。
+
 目标：换台 5 秒内出画面、播放不卡、优先 1080P；能走原生就不走网页（网页的分片要用 JS 解密，老电视 CPU 吃力）。
 
 ## 代码地图
@@ -71,6 +73,8 @@ cd android && ./gradlew :app:assembleRelease
 
 没有自动化测试，靠实机。**先模拟器，没问题再上电视。**
 
+- 模拟器从快照恢复后时钟可能慢几小时，央视频和咪咕都会取不到流；先核对 `adb shell date`，不对就用 `-no-snapshot` 冷启动。
+- 咪咕线路在走代理的网络下一律 403，只能在电视上测。未登录时它最高只有 540P。
 - 模拟器是 arm64，跑不了 32 位库；电视是 Android 9、32 位、2 GB 内存，很多问题只在电视上出现（CPU 慢、先后顺序不同）。
 - 出画面的耗时看日志：`adb logcat -s ysp-tv`，找 `picture after …ms via web|native`。服务日志的标签是 `ysp-node` 和 `NODEJS-MOBILE`，也可以在设置里看。
 - 用单独包名的测试版时，端口也要换（如 1906），否则会和正式版的服务冲突。
